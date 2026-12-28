@@ -19,9 +19,10 @@ import {
   type PalindromProfile,
   venueConcertsDocumentSchema,
 } from "./types.js";
-import { parseBoxOfficeReportCsv } from "./venue/report.js";
+import { parseBoxOfficeReportFile } from "./venue/report.js";
+import { scanVenueFolderOnce, startVenueFolderWatch, type WatchFileOutcome } from "./venue/watch.js";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 type ParsedArgs = {
   positionals: string[];
@@ -82,9 +83,11 @@ Usage:
   palindrom cue export <file.json> [--lang fr|en] [--out <file.csv>]
   palindrom cue submit <file.json> [--api-url <url>] [--json]
 
-  palindrom venue parse <report.csv> [--taxes-included] [--association-member] [--today YYYY-MM-DD]
-                                     [--out <file.json>] [--json]
+  palindrom venue parse <report.csv|xlsx> [--taxes-included] [--association-member] [--today YYYY-MM-DD]
+                                          [--out <file.json>] [--json]
   palindrom venue submit <concerts.json> [--api-url <url>] [--json]
+  palindrom venue watch <dir> [--submit] [--once] [--taxes-included] [--association-member]
+                              [--api-url <url>] [--json]
 
   palindrom mcp [--profile producer|venue]
   palindrom auth login --key <palindrom_producer_...|palindrom_venue_...> [--api-url <url>]
@@ -295,10 +298,9 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
   if (domain === "venue") {
     if (action === "parse") {
-      if (!target) fail("Missing box-office CSV/TSV file path.", asJson);
-      const content = readFileSync(target, "utf8");
+      if (!target) fail("Missing box-office CSV/TSV/XLSX file path.", asJson);
       const today = strFlag(flags, "today") ?? new Date().toISOString().slice(0, 10);
-      const res = parseBoxOfficeReportCsv(content, {
+      const res = parseBoxOfficeReportFile(target, {
         today,
         taxesIncluded: boolFlag(flags, "taxes-included"),
         associationMember: boolFlag(flags, "association-member"),
@@ -338,6 +340,77 @@ export async function runCli(argv: readonly string[]): Promise<void> {
           `Submitted concerts: ${res.data.added} added, ${res.data.skippedExisting} existing, ${res.data.skippedUpcoming} upcoming.\n`,
         );
       }
+      return;
+    }
+
+    if (action === "watch") {
+      if (!target) fail("Missing folder path to watch for box-office reports (.csv, .tsv, .xlsx).", asJson);
+      const shouldSubmit = boolFlag(flags, "submit");
+      const once = boolFlag(flags, "once");
+      const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
+      if (shouldSubmit && !creds.apiKey) {
+        fail("Missing API key for --submit. Set PALINDROM_API_KEY or run `palindrom auth login --key palindrom_venue_...`.", asJson);
+      }
+
+      const logOutcome = (outcome: WatchFileOutcome) => {
+        if (asJson) {
+          process.stdout.write(`${JSON.stringify(outcome)}\n`);
+          return;
+        }
+        if (outcome.status === "error") {
+          process.stderr.write(`[error] ${outcome.file}: ${outcome.error}\n`);
+          return;
+        }
+        if (outcome.status === "submitted") {
+          process.stdout.write(
+            `[submitted] ${outcome.file}: ${outcome.submission?.added ?? 0} added, ${outcome.submission?.skippedExisting ?? 0} existing\n`,
+          );
+        } else if (outcome.status === "needs_tax_confirmation") {
+          process.stdout.write(
+            `[skipped] ${outcome.file}: column "${outcome.report.amountColumn}" has unknown tax inclusion. Re-run with --taxes-included if GST/QST are included.\n`,
+          );
+        } else if (outcome.status === "parsed") {
+          process.stdout.write(
+            `[parsed] ${outcome.file}: ${outcome.report.concerts.length} past concerts (est. $${outcome.report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD)\n`,
+          );
+        } else {
+          process.stdout.write(`[skipped] ${outcome.file}: no past concerts (${outcome.report.upcoming} upcoming)\n`);
+        }
+      };
+
+      const watchOpts = {
+        directory: target,
+        today: strFlag(flags, "today"),
+        taxesIncluded: boolFlag(flags, "taxes-included"),
+        associationMember: boolFlag(flags, "association-member"),
+        submit: shouldSubmit,
+        apiKey: creds.apiKey,
+        apiUrl: creds.apiUrl,
+        onOutcome: once ? undefined : logOutcome,
+      };
+
+      if (once) {
+        const outcomes = await scanVenueFolderOnce(watchOpts);
+        if (asJson) {
+          printJson({ directory: target, outcomes });
+        } else {
+          for (const outcome of outcomes) logOutcome(outcome);
+        }
+        return;
+      }
+
+      if (!asJson) {
+        process.stdout.write(`Watching ${target} for box-office reports (.csv, .tsv, .xlsx)... (Ctrl+C to stop)\n`);
+      }
+      const handle = startVenueFolderWatch(watchOpts);
+      process.on("SIGINT", () => {
+        handle.close();
+        process.exit(0);
+      });
+      process.on("SIGTERM", () => {
+        handle.close();
+        process.exit(0);
+      });
       return;
     }
 

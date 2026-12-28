@@ -5,7 +5,7 @@ import { detectProfileFromApiKey, resolveCredentials, submitCueSheet, submitVenu
 import { extractCueSheet, type SupportedCueFormat } from "../cue/parsers.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "../cue/validate.js";
 import { cueSheetDocumentSchema, type PalindromProfile, venueConcertsDocumentSchema } from "../types.js";
-import { parseBoxOfficeReportCsv } from "../venue/report.js";
+import { parseBoxOfficeReportFile } from "../venue/report.js";
 
 /*
  * Role-scoped local MCP server (JSON-RPC 2.0 over stdio).
@@ -87,11 +87,11 @@ const VENUE_TOOLS: readonly McpToolDef[] = [
   {
     name: "palindrom_venue_parse_report",
     description:
-      "Parses a local box-office CSV/TSV report (Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, Zeffy) entirely in memory, stripping all ticket buyer PII and estimating SOCAN Tariff 4.A + Ré:Sonne fees.",
+      "Parses a local box-office CSV/TSV/XLSX report (Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, Zeffy) entirely in memory, stripping all ticket buyer PII and estimating SOCAN Tariff 4.A + Ré:Sonne fees.",
     inputSchema: {
       type: "object",
       properties: {
-        filePath: { type: "string", description: "Path to the local box-office CSV/TSV file." },
+        filePath: { type: "string", description: "Path to the local box-office CSV, TSV, or XLSX file." },
         today: { type: "string", description: "Reference date YYYY-MM-DD (defaults to today)." },
         taxesIncluded: {
           type: "boolean",
@@ -217,9 +217,8 @@ export async function callMcpTool(
   if (name === "palindrom_venue_parse_report") {
     const filePath = typeof args.filePath === "string" ? args.filePath : "";
     if (!filePath) return { isError: true, data: { error: "filePath is required." } };
-    const content = readFileSync(filePath, "utf8");
     const today = typeof args.today === "string" ? args.today : new Date().toISOString().slice(0, 10);
-    const res = parseBoxOfficeReportCsv(content, {
+    const res = parseBoxOfficeReportFile(filePath, {
       today,
       taxesIncluded: Boolean(args.taxesIncluded),
       associationMember: Boolean(args.associationMember),

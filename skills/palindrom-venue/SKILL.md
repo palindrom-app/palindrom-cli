@@ -12,9 +12,9 @@ description: Parse Québec venue box-office reports (Tuxedo, Le Point de Vente, 
 4. **Palindrom never files to Entandem**: Remind the venue that Palindrom prepares the facts and declaration; the venue always reviews, signs, and sends the declaration to Entandem itself.
 
 ## Standard Procedure
-1. **Parse locally**:
+1. **Parse locally** (`.csv`, `.tsv`, or Excel `.xlsx`):
    ```bash
-   palindrom venue parse <report.csv> --out concerts.json --json
+   palindrom venue parse <report.csv|xlsx> --out concerts.json --json
    ```
 2. **Check ambiguities**:
    - If `taxes === "unknown"`, ask whether the receipts column (`amountColumn`) includes taxes. Re-run with `--taxes-included` if yes.
@@ -23,3 +23,8 @@ description: Parse Québec venue box-office reports (Tuxedo, Le Point de Vente, 
    ```bash
    palindrom venue submit concerts.json --json
    ```
+4. **Optional watched folder** (for venues or ticketing partners exporting recurring CSV/XLSX files without an API):
+   ```bash
+   palindrom venue watch <folder> --submit --once --json
+   ```
+   Files with ambiguous tax columns are automatically skipped (`needs_tax_confirmation`) and never guessed.

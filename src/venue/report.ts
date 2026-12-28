@@ -1,6 +1,8 @@
+import { readFileSync } from "node:fs";
 import { normalizeText, parseIsoDate } from "../cue/normalize.js";
 import { parseDelimitedTable } from "../cue/parsers.js";
 import type { VenueConcertItem } from "../types.js";
+import { parseXlsxTable } from "./xlsx.js";
 
 /*
  * Local zero-PII box office report parser (Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, Zeffy)
@@ -196,11 +198,11 @@ export type ParsedVenueReport = {
   };
 };
 
-export function parseBoxOfficeReportCsv(
-  content: string,
+export function parseBoxOfficeReportTable(
+  table: { headers: readonly string[]; rows: readonly Record<string, string>[] },
   options: { today: string; taxesIncluded?: boolean; associationMember?: boolean },
 ): { ok: true; report: ParsedVenueReport } | { ok: false; error: string } {
-  const { headers, rows } = parseDelimitedTable(content);
+  const { headers, rows } = table;
   if (headers.length === 0) {
     return { ok: false, error: "Empty box-office report." };
   }
@@ -284,4 +286,27 @@ export function parseBoxOfficeReportCsv(
       },
     },
   };
+}
+
+export function parseBoxOfficeReportCsv(
+  content: string,
+  options: { today: string; taxesIncluded?: boolean; associationMember?: boolean },
+): { ok: true; report: ParsedVenueReport } | { ok: false; error: string } {
+  return parseBoxOfficeReportTable(parseDelimitedTable(content), options);
+}
+
+/** Parses a local `.csv`, `.tsv`, `.txt`, or `.xlsx` box-office report in memory without exposing buyer PII. */
+export function parseBoxOfficeReportFile(
+  filePath: string,
+  options: { today: string; taxesIncluded?: boolean; associationMember?: boolean },
+): { ok: true; report: ParsedVenueReport } | { ok: false; error: string } {
+  if (/\.xlsx$/i.test(filePath)) {
+    try {
+      const table = parseXlsxTable(readFileSync(filePath));
+      return parseBoxOfficeReportTable(table, options);
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : "Invalid .xlsx file." };
+    }
+  }
+  return parseBoxOfficeReportCsv(readFileSync(filePath, "utf8"), options);
 }

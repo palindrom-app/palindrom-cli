@@ -1,10 +1,12 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { deflateRawSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { detectProfileFromApiKey, submitCueSheet, submitVenueConcerts } from "../src/client.js";
 import { handleJsonRpcMessage } from "../src/mcp/server.js";
-import { parseBoxOfficeReportCsv } from "../src/venue/report.js";
+import { parseBoxOfficeReportCsv, parseBoxOfficeReportFile } from "../src/venue/report.js";
+import { scanVenueFolderOnce } from "../src/venue/watch.js";
 
 const tempDir = mkdtempSync(join(tmpdir(), "palindrom-cli-test-"));
 afterAll(() => {
@@ -142,5 +144,118 @@ describe("API key profile detection & role-scoped MCP isolation", () => {
     expect(parsed.result.isError).toBe(false);
     const body = JSON.parse(parsed.result.content[0]!.text) as { concerts: unknown[] };
     expect(body.concerts).toHaveLength(1);
+  });
+});
+
+/** Builds a minimal valid `.xlsx` ZIP buffer in-memory for testing zero-dependency Excel parsing. */
+function buildMinimalXlsx(entries: Record<string, string>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const [name, content] of Object.entries(entries)) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const raw = Buffer.from(content, "utf8");
+    const compressed = deflateRawSync(raw);
+
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(raw.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+
+    localParts.push(local, nameBuf, compressed);
+
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(raw.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centralParts.push(central, nameBuf);
+
+    offset += local.length + nameBuf.length + compressed.length;
+  }
+
+  const centralDir = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(Object.keys(entries).length, 8);
+  eocd.writeUInt16LE(Object.keys(entries).length, 10);
+  eocd.writeUInt32LE(centralDir.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+
+  return Buffer.concat([...localParts, centralDir, eocd]);
+}
+
+describe("Excel (.xlsx) box-office support & folder-watch mode", () => {
+  it("parses .xlsx box-office reports locally with zero PII and Excel serial dates", () => {
+    const xlsxBuf = buildMinimalXlsx({
+      "xl/styles.xml": `<?xml version="1.0"?><styleSheet><cellXfs count="2"><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>`,
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData>
+        <row r="1">
+          <c r="A1" t="inlineStr"><is><t>Acheteur</t></is></c>
+          <c r="B1" t="inlineStr"><is><t>Date du spectacle</t></is></c>
+          <c r="C1" t="inlineStr"><is><t>Artiste</t></is></c>
+          <c r="D1" t="inlineStr"><is><t>Recettes hors taxes</t></is></c>
+        </row>
+        <row r="2">
+          <c r="A2" t="inlineStr"><is><t>Secret Buyer Name</t></is></c>
+          <c r="B2" t="n" s="1"><v>46305</v></c>
+          <c r="C2" t="inlineStr"><is><t>Les Louanges</t></is></c>
+          <c r="D2" t="n"><v>2500</v></c>
+        </row>
+      </sheetData></worksheet>`,
+    });
+
+    const xlsxPath = join(tempDir, "tuxedo.xlsx");
+    writeFileSync(xlsxPath, xlsxBuf);
+
+    const res = parseBoxOfficeReportFile(xlsxPath, { today: "2026-10-20" });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(JSON.stringify(res.report)).not.toContain("Secret Buyer Name");
+    expect(res.report.taxes).toBe("excluded");
+    expect(res.report.concerts).toHaveLength(1);
+    expect(res.report.concerts[0]).toMatchObject({
+      artist: "Les Louanges",
+      performedOn: "2026-10-10",
+      amountBeforeTaxes: 2500,
+    });
+  });
+
+  it("refuses to auto-submit files with unknown tax inclusion in watch mode, while submitting clear pre-tax files", async () => {
+    const watchDir = join(tempDir, "watch-folder");
+    mkdirSync(watchDir, { recursive: true });
+    writeFileSync(join(watchDir, "01-clear.csv"), TUXEDO_REPORT, "utf8");
+    writeFileSync(join(watchDir, "02-ambiguous.csv"), "Date,Artiste,Recettes\n2026-10-10,Ariane Roy,1200\n", "utf8");
+
+    const pushed: unknown[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      pushed.push(JSON.parse(String(init?.body ?? "{}")));
+      return new Response(JSON.stringify({ ok: true, added: 1, skippedExisting: 0, skippedUpcoming: 0 }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const outcomes = await scanVenueFolderOnce({
+      directory: watchDir,
+      today: "2026-10-20",
+      submit: true,
+      apiKey: "palindrom_venue_testkey",
+      apiUrl: "http://localhost:3000",
+      fetchImpl: mockFetch,
+    });
+
+    expect(outcomes).toHaveLength(2);
+    expect(outcomes[0]?.status).toBe("submitted");
+    expect(outcomes[1]?.status).toBe("needs_tax_confirmation");
+    expect(pushed).toHaveLength(1);
   });
 });

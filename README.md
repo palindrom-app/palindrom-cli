@@ -41,15 +41,20 @@ palindrom cue submit cue-sheet.json
 
 ## Venues (`palindrom venue` / `palindrom-venue`)
 
-Parses Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, and Zeffy CSV/TSV reports **in memory locally**, stripping all ticket buyer PII and estimating SOCAN Tariff 4.A (2025–2027) + Ré:Sonne fees.
+Parses Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, and Zeffy **CSV, TSV, and Excel `.xlsx`** reports **in memory locally**, stripping all ticket buyer PII and estimating SOCAN Tariff 4.A (2025–2027) + Ré:Sonne fees.
 
 ```bash
-# 1. Parse locally (zero buyer PII)
-palindrom venue parse rapport-billetterie.csv --out concerts.json
+# 1. Parse locally (CSV, TSV, or Excel .xlsx — zero buyer PII)
+palindrom venue parse rapport-billetterie.xlsx --out concerts.json
 
 # 2. Optional: push aggregates to Palindrom (requires palindrom_venue_... key)
 export PALINDROM_API_KEY="palindrom_venue_..."
 palindrom venue submit concerts.json
+
+# 3. Folder-watch mode for ticketing systems without an API (drop file -> auto-sync)
+palindrom venue watch ./exports-billetterie --submit
+# Or one-shot batch for cron / scheduled tasks:
+palindrom venue watch ./exports-billetterie --submit --once
 ```
 
 ## Local MCP Server (Claude Desktop / AI Agents)
