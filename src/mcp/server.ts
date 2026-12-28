@@ -6,6 +6,7 @@ import { extractCueSheet, type SupportedCueFormat } from "../cue/parsers.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "../cue/validate.js";
 import { cueSheetDocumentSchema, type PalindromProfile, venueConcertsDocumentSchema } from "../types.js";
 import { parseBoxOfficeReportFile } from "../venue/report.js";
+import { VERSION } from "../version.js";
 
 /*
  * Role-scoped local MCP server (JSON-RPC 2.0 over stdio).
@@ -14,7 +15,7 @@ import { parseBoxOfficeReportFile } from "../venue/report.js";
  * A venue assistant never sees AV editing tools; a post-production assistant never sees box-office tools.
  */
 
-const SERVER_INFO = { name: "palindrom-cli", version: "0.1.0" };
+const SERVER_INFO = { name: "palindrom-cli", version: VERSION };
 const PROTOCOL_VERSION = "2024-11-05";
 
 export type McpToolDef = {

@@ -19,10 +19,9 @@ import {
   type PalindromProfile,
   venueConcertsDocumentSchema,
 } from "./types.js";
+import { VERSION } from "./version.js";
 import { parseBoxOfficeReportFile } from "./venue/report.js";
 import { scanVenueFolderOnce, startVenueFolderWatch, type WatchFileOutcome } from "./venue/watch.js";
-
-const VERSION = "0.2.0";
 
 type ParsedArgs = {
   positionals: string[];

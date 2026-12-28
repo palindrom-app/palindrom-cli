@@ -1,7 +1,7 @@
 {
   "name": "@palindrom-app/cli",
   "version": "0.2.0",
-  "description": "Local-first CLI & MCP server for AV cue sheets (Pro Tools, EDL, FCPXML, Resolve) and venue box-office reports — Palindrom",
+  "description": "Local-first CLI & MCP server for AV cue sheets (Pro Tools, EDL, FCPXML, Premiere XML, DaVinci Resolve, Reaper) and venue box-office reports — Palindrom",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -39,6 +39,7 @@
     "type": "git",
     "url": "https://github.com/palindrom-app/palindrom-cli.git"
   },
+  "homepage": "https://palindrom.ca",
   "keywords": [
     "palindrom",
     "cue-sheet",
@@ -48,6 +49,11 @@
     "edl",
     "fcpxml",
     "davinci-resolve",
+    "premiere-pro",
+    "reaper",
+    "box-office",
+    "concert-licence",
+    "entandem",
     "mcp",
     "cli",
     "music-royalties"
