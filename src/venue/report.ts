@@ -1,0 +1,287 @@
+import { normalizeText, parseIsoDate } from "../cue/normalize.js";
+import { parseDelimitedTable } from "../cue/parsers.js";
+import type { VenueConcertItem } from "../types.js";
+
+/*
+ * Local zero-PII box office report parser (Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, Zeffy)
+ * and SOCAN Tariff 4.A (2025-2027) licence estimator.
+ * Buyer columns (name, email, phone, card, address) are NEVER read, logged, or emitted.
+ */
+
+const SOCAN_RATE = 0.03;
+export const SOCAN_MINIMUM_FEE = 49.93;
+export const RESOUND_FEE = 15;
+const QUEBEC_TAXES = 1.14975;
+
+const roundCents = (value: number) => Math.round((value + Number.EPSILON) * 100) / 100;
+
+export function estimateSocanLicenceFee(amountBeforeTaxes: number): number {
+  return Math.max(roundCents(amountBeforeTaxes * SOCAN_RATE), SOCAN_MINIMUM_FEE);
+}
+
+export function stripQuebecTaxes(amountWithTaxes: number): number {
+  return roundCents(amountWithTaxes / QUEBEC_TAXES);
+}
+
+const DATE_NAMES = [
+  "date du spectacle",
+  "date du concert",
+  "date de la representation",
+  "date de representation",
+  "date de l evenement",
+  "date evenement",
+  "date spectacle",
+  "date representation",
+  "date de debut",
+  "event start date",
+  "start date",
+  "event date",
+  "show date",
+  "performance date",
+  "concert date",
+  "representation",
+  "date",
+];
+
+const SHOW_NAMES = [
+  "artiste",
+  "artist",
+  "interprete",
+  "nom du spectacle",
+  "titre du spectacle",
+  "spectacle",
+  "nom de l evenement",
+  "titre de l evenement",
+  "evenement",
+  "event title",
+  "event name",
+  "event",
+  "show name",
+  "show",
+  "concert",
+  "titre",
+  "title",
+];
+
+const TIME_NAMES = [
+  "heure du spectacle",
+  "heure de representation",
+  "heure de debut",
+  "event start time",
+  "heure",
+  "event time",
+  "show time",
+  "start time",
+];
+
+const BEFORE_TAXES =
+  /hors taxes?|avant taxes?|sans taxes?|sous total|sub ?total|before tax(?:es)?|excluding tax(?:es)?|excl tax(?:es)?|pre tax|net ticket sales/;
+
+const AMOUNT_NAMES = [
+  "recettes brutes",
+  "recettes billetterie",
+  "ventes nettes",
+  "recettes",
+  "recette",
+  "revenus bruts",
+  "revenus",
+  "revenu",
+  "ventes brutes",
+  "ventes",
+  "gross receipts",
+  "gross ticket sales",
+  "gross sales",
+  "gross revenue",
+  "ticket revenue",
+  "revenue",
+  "sales",
+  "montant total",
+  "montant",
+  "total",
+  "amount",
+];
+
+const NOT_RECEIPTS = /frais|fees?\b|tax|tps|tvq|gst|qst|rembours|refund|rabais|discount|nombre|number|quantit|billets|tickets/;
+
+function findColumn(headers: readonly string[], names: readonly string[]): string | null {
+  const known = new Map(headers.map((header) => [normalizeText(header), header]));
+  for (const name of names) {
+    if (known.has(name)) return known.get(name)!;
+  }
+  return null;
+}
+
+function findAmountColumn(headers: readonly string[]): { column: string; taxes: "excluded" | "unknown" } | null {
+  const beforeTaxes = headers.filter((header) => {
+    const name = normalizeText(header);
+    return BEFORE_TAXES.test(name) && !NOT_RECEIPTS.test(name.replace(BEFORE_TAXES, " "));
+  });
+  if (beforeTaxes.length > 1) return null;
+  if (beforeTaxes[0]) return { column: beforeTaxes[0], taxes: "excluded" };
+  const column = findColumn(headers, AMOUNT_NAMES);
+  return column ? { column, taxes: "unknown" } : null;
+}
+
+type DayOrder = "day_first" | "month_first";
+const SLASHED = /^(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})$/;
+
+function dayOrder(dates: readonly string[]): DayOrder | null {
+  let order: DayOrder | null = null;
+  for (const value of dates) {
+    const match = SLASHED.exec(value);
+    if (!match) continue;
+    const found = Number(match[1]) > 12 ? "day_first" : Number(match[2]) > 12 ? "month_first" : null;
+    if (found && order && found !== order) return null;
+    order ??= found;
+  }
+  return order;
+}
+
+function splitDateTime(value: string): { day: string; time: string } {
+  const match = /^(\S+?)(?:[T\s]+(\d{1,2}\s?[:h].*))?$/i.exec(value.trim());
+  return { day: match?.[1] ?? "", time: match?.[2] ?? "" };
+}
+
+function parseDay(day: string, order: DayOrder | null): string | null {
+  const iso = parseIsoDate(day);
+  if (iso) return iso;
+  const match = SLASHED.exec(day);
+  if (!match || !order) return null;
+  const [, first, second, year] = match;
+  return parseIsoDate(order === "day_first" ? `${year}-${second}-${first}` : `${year}-${first}-${second}`);
+}
+
+export function parseTime(value: string | null | undefined): string {
+  const match = /^(\d{1,2})\s?[:h]\s?(\d{2})?(?::\d{2}(?:\.\d+)?)?\s*(am|pm)?$/i.exec(value?.trim() ?? "");
+  if (!match) return "";
+  const half = match[3]?.toLowerCase();
+  let hour = Number(match[1]);
+  if (half && (hour < 1 || hour > 12)) return "";
+  if (half) hour = (hour % 12) + (half === "pm" ? 12 : 0);
+  const minute = Number(match[2] ?? "0");
+  if (hour > 23 || minute > 59) return "";
+  return `${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
+}
+
+function parseDecimal(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = raw.replace(/\u00a0/g, " ").replace(/[$€£\s]/g, "").trim();
+  if (!cleaned) return null;
+  // Support French decimals like `1 234,50` or English `1,234.50`
+  const hasComma = cleaned.includes(",");
+  const hasDot = cleaned.includes(".");
+  let normalized = cleaned;
+  if (hasComma && hasDot) {
+    normalized = cleaned.lastIndexOf(",") > cleaned.lastIndexOf(".")
+      ? cleaned.replace(/\./g, "").replace(",", ".")
+      : cleaned.replace(/,/g, "");
+  } else if (hasComma) {
+    normalized = /,\d{1,2}$/.test(cleaned) ? cleaned.replace(",", ".") : cleaned.replace(/,/g, "");
+  }
+  const num = Number(normalized);
+  return Number.isFinite(num) ? num : null;
+}
+
+export type ParsedVenueReport = {
+  concerts: VenueConcertItem[];
+  taxes: "excluded" | "unknown";
+  amountColumn: string;
+  skippedRows: number;
+  upcoming: number;
+  estimates: {
+    socanTariff4ATotal: number;
+    resoundTotal: number;
+    combinedTotalBeforeTaxes: number;
+    currency: "CAD";
+  };
+};
+
+export function parseBoxOfficeReportCsv(
+  content: string,
+  options: { today: string; taxesIncluded?: boolean; associationMember?: boolean },
+): { ok: true; report: ParsedVenueReport } | { ok: false; error: string } {
+  const { headers, rows } = parseDelimitedTable(content);
+  if (headers.length === 0) {
+    return { ok: false, error: "Empty box-office report." };
+  }
+
+  const dateColumn = findColumn(headers, DATE_NAMES);
+  const showColumn = findColumn(headers, SHOW_NAMES);
+  const timeColumn = findColumn(headers, TIME_NAMES);
+  const amountColumn = findAmountColumn(headers);
+  if (!dateColumn || !showColumn || !amountColumn) {
+    return {
+      ok: false,
+      error: "Could not unambiguously identify date, artist/show, and receipts columns. Check the CSV headers.",
+    };
+  }
+
+  const order = dayOrder(rows.map((row) => splitDateTime(row[dateColumn] ?? "").day));
+  const byConcert = new Map<string, { artist: string; performedOn: string; startTime: string; cents: number }>();
+  let skippedRows = 0;
+
+  for (const row of rows) {
+    const dated = splitDateTime(row[dateColumn] ?? "");
+    const performedOn = parseDay(dated.day, order);
+    if (!performedOn && SLASHED.test(dated.day)) {
+      return { ok: false, error: "Ambiguous date format (DD/MM vs MM/DD cannot be determined safely)." };
+    }
+    const artist = (row[showColumn] ?? "").trim().slice(0, 200);
+    const artistKey = normalizeText(artist);
+    const amount = parseDecimal(row[amountColumn.column]);
+    if (!performedOn || !artistKey || amount === null) {
+      skippedRows += 1;
+      continue;
+    }
+    const startTime = parseTime(timeColumn ? row[timeColumn] : dated.time);
+    const key = `${performedOn}|${startTime}|${artistKey}`;
+    const entry = byConcert.get(key) ?? { artist, performedOn, startTime, cents: 0 };
+    entry.cents += Math.round(amount * 100);
+    byConcert.set(key, entry);
+  }
+
+  const all = [...byConcert.values()];
+  if (all.length === 0 || all.some((c) => c.cents < 0)) {
+    return { ok: false, error: "No valid non-negative concert receipts found in report." };
+  }
+
+  const past = all
+    .filter((c) => c.performedOn <= options.today)
+    .sort((a, b) => a.performedOn.localeCompare(b.performedOn) || a.startTime.localeCompare(b.startTime));
+
+  const effectiveTaxes: "excluded" | "unknown" = options.taxesIncluded ? "excluded" : amountColumn.taxes;
+  const concerts: VenueConcertItem[] = past.map((c) => {
+    const rawAmount = roundCents(c.cents / 100);
+    const amountBeforeTaxes = options.taxesIncluded ? stripQuebecTaxes(rawAmount) : rawAmount;
+    return {
+      artist: c.artist,
+      performedOn: c.performedOn,
+      startTime: c.startTime,
+      amountBeforeTaxes,
+      isFree: amountBeforeTaxes === 0,
+      promoter: null,
+    };
+  });
+
+  const socanTariff4ATotal = roundCents(
+    concerts.reduce((sum, c) => sum + estimateSocanLicenceFee(c.amountBeforeTaxes ?? 0), 0),
+  );
+  const resoundTotal = options.associationMember ? 0 : roundCents(concerts.length * RESOUND_FEE);
+
+  return {
+    ok: true,
+    report: {
+      concerts,
+      taxes: effectiveTaxes,
+      amountColumn: amountColumn.column,
+      skippedRows,
+      upcoming: all.length - past.length,
+      estimates: {
+        socanTariff4ATotal,
+        resoundTotal,
+        combinedTotalBeforeTaxes: roundCents(socanTariff4ATotal + resoundTotal),
+        currency: "CAD",
+      },
+    },
+  };
+}

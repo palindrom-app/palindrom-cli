@@ -1,0 +1,11 @@
+# pnpm security protections (same model as palindrom).
+allowBuilds:
+  esbuild: true
+strictDepBuilds: true
+minimumReleaseAge: 4320
+trustPolicy: no-downgrade
+blockExoticSubdeps: true
+
+# Same pinned exception as palindrom (TypeScript types only, no code executed).
+trustPolicyExclude:
+  - "undici-types@6.21.0"

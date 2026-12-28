@@ -1,0 +1,358 @@
+import { readFileSync, writeFileSync } from "node:fs";
+import { basename } from "node:path";
+import {
+  clearLocalConfig,
+  DEFAULT_API_URL,
+  detectProfileFromApiKey,
+  resolveCredentials,
+  submitCueSheet,
+  submitVenueConcerts,
+  writeLocalConfig,
+} from "./client.js";
+import { formatCueDuration } from "./cue/normalize.js";
+import { extractCueSheet, type SupportedCueFormat } from "./cue/parsers.js";
+import { buildSocanCueSheetCsv, validateCueSheet } from "./cue/validate.js";
+import { startMcpStdioServer } from "./mcp/server.js";
+import {
+  cueSheetDocumentSchema,
+  PALINDROM_PROFILES,
+  type PalindromProfile,
+  venueConcertsDocumentSchema,
+} from "./types.js";
+import { parseBoxOfficeReportCsv } from "./venue/report.js";
+
+const VERSION = "0.1.0";
+
+type ParsedArgs = {
+  positionals: string[];
+  flags: Record<string, string | boolean>;
+};
+
+function parseArgs(argv: readonly string[]): ParsedArgs {
+  const positionals: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      positionals.push(...argv.slice(i + 1));
+      break;
+    }
+    if (arg.startsWith("--")) {
+      const eq = arg.indexOf("=");
+      if (eq >= 0) {
+        flags[arg.slice(2, eq)] = arg.slice(eq + 1);
+      } else {
+        const key = arg.slice(2);
+        const next = argv[i + 1];
+        if (next && !next.startsWith("-")) {
+          flags[key] = next;
+          i += 1;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (arg === "-h") {
+      flags.help = true;
+    } else if (arg === "-v") {
+      flags.version = true;
+    } else {
+      positionals.push(arg);
+    }
+  }
+  return { positionals, flags };
+}
+
+function strFlag(flags: Record<string, string | boolean>, key: string): string | undefined {
+  const v = flags[key];
+  return typeof v === "string" ? v : undefined;
+}
+
+function boolFlag(flags: Record<string, string | boolean>, key: string): boolean {
+  return flags[key] === true || flags[key] === "true";
+}
+
+function printHelp(): void {
+  process.stdout.write(`palindrom v${VERSION} — Local-first CLI & MCP for AV cue sheets and venue box-office reports
+
+Usage:
+  palindrom cue extract <file> [--format auto|protools|edl|fcpxml|csv] [--fps 24] [--track <regex>]
+                               [--title <str>] [--episode <str>] [--broadcaster <str>] [--air-date YYYY-MM-DD]
+                               [--out <file.json>] [--json]
+  palindrom cue validate <file.json> [--json]
+  palindrom cue export <file.json> [--lang fr|en] [--out <file.csv>]
+  palindrom cue submit <file.json> [--api-url <url>] [--json]
+
+  palindrom venue parse <report.csv> [--taxes-included] [--association-member] [--today YYYY-MM-DD]
+                                     [--out <file.json>] [--json]
+  palindrom venue submit <concerts.json> [--api-url <url>] [--json]
+
+  palindrom mcp [--profile producer|venue]
+  palindrom auth login --key <palindrom_producer_...|palindrom_venue_...> [--api-url <url>]
+  palindrom auth status [--json]
+  palindrom auth logout
+
+Environment:
+  PALINDROM_API_KEY   Scoped key (palindrom_producer_... or palindrom_venue_...)
+  PALINDROM_API_URL   Palindrom server URL (default: ${DEFAULT_API_URL})
+`);
+}
+
+function printJson(value: unknown): void {
+  process.stdout.write(`${JSON.stringify(value, null, 2)}\n`);
+}
+
+function fail(message: string, asJson: boolean, code = 1): never {
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`);
+  } else {
+    process.stderr.write(`Error: ${message}\n`);
+  }
+  process.exit(code);
+}
+
+export async function runCli(argv: readonly string[]): Promise<void> {
+  const { positionals, flags } = parseArgs(argv);
+  const asJson = boolFlag(flags, "json");
+
+  if (boolFlag(flags, "version")) {
+    process.stdout.write(`${VERSION}\n`);
+    return;
+  }
+  if (boolFlag(flags, "help") || positionals.length === 0) {
+    printHelp();
+    return;
+  }
+
+  const [domain, action, target] = positionals;
+
+  if (domain === "mcp") {
+    const rawProfile = strFlag(flags, "profile");
+    let profile: PalindromProfile | undefined;
+    if (rawProfile) {
+      if (!PALINDROM_PROFILES.includes(rawProfile as PalindromProfile)) {
+        fail(`Invalid --profile "${rawProfile}". Expected "producer" or "venue".`, asJson);
+      }
+      profile = rawProfile as PalindromProfile;
+    }
+    startMcpStdioServer(profile);
+    return;
+  }
+
+  if (domain === "auth") {
+    if (action === "login") {
+      const apiKey = strFlag(flags, "key");
+      if (!apiKey) fail("Missing --key <palindrom_producer_...|palindrom_venue_...>.", asJson);
+      const detected = detectProfileFromApiKey(apiKey);
+      if (!detected) fail("Key must start with palindrom_producer_ or palindrom_venue_.", asJson);
+      const apiUrl = strFlag(flags, "api-url") ?? DEFAULT_API_URL;
+      const savedAt = writeLocalConfig({ apiKey, apiUrl });
+      if (asJson) {
+        printJson({ ok: true, profile: detected, apiUrl, configPath: savedAt });
+      } else {
+        process.stdout.write(`Saved ${detected} key to ${savedAt} (${apiUrl}).\n`);
+      }
+      return;
+    }
+    if (action === "logout") {
+      const removed = clearLocalConfig();
+      if (asJson) {
+        printJson({ ok: true, removed });
+      } else {
+        process.stdout.write(removed ? "Removed saved Palindrom credentials.\n" : "No saved credentials found.\n");
+      }
+      return;
+    }
+    if (action === "status" || !action) {
+      const creds = resolveCredentials();
+      const profile = detectProfileFromApiKey(creds.apiKey);
+      const status = {
+        authenticated: Boolean(creds.apiKey),
+        profile,
+        keyPrefix: creds.apiKey ? `${creds.apiKey.slice(0, 22)}...` : null,
+        apiUrl: creds.apiUrl,
+      };
+      if (asJson) {
+        printJson(status);
+      } else {
+        process.stdout.write(
+          status.authenticated
+            ? `Authenticated (${status.profile}) · ${status.keyPrefix} · ${status.apiUrl}\n`
+            : `Not authenticated (offline mode). Server: ${status.apiUrl}\n`,
+        );
+      }
+      return;
+    }
+    fail(`Unknown auth subcommand "${action}".`, asJson);
+  }
+
+  if (domain === "cue") {
+    if (action === "extract") {
+      if (!target) fail("Missing input file path (Pro Tools .txt, .edl, .fcpxml, or .csv).", asJson);
+      const content = readFileSync(target, "utf8");
+      const fpsRaw = strFlag(flags, "fps");
+      const fps = fpsRaw ? Number(fpsRaw) : 24;
+      if (!Number.isFinite(fps) || fps <= 0) fail("Invalid --fps value.", asJson);
+      const trackPattern = strFlag(flags, "track");
+      const result = extractCueSheet(content, {
+        format: (strFlag(flags, "format") as SupportedCueFormat | undefined) ?? "auto",
+        filename: basename(target),
+        fps,
+        trackFilter: trackPattern ? new RegExp(trackPattern, "i") : null,
+        productionTitle: strFlag(flags, "title"),
+        episodeTitle: strFlag(flags, "episode") ?? null,
+        broadcaster: strFlag(flags, "broadcaster") ?? null,
+        airDate: strFlag(flags, "air-date") ?? null,
+      });
+
+      const outPath = strFlag(flags, "out");
+      if (outPath) {
+        writeFileSync(outPath, `${JSON.stringify(result.document, null, 2)}\n`, "utf8");
+      }
+
+      if (asJson) {
+        printJson({ ...result, writtenTo: outPath ?? null });
+      } else if (outPath) {
+        process.stdout.write(
+          `Extracted ${result.stats.extractedCues} cues (${formatCueDuration(result.stats.totalDurationSeconds)}) from ${result.format} -> ${outPath}\n`,
+        );
+      } else {
+        printJson(result.document);
+      }
+      return;
+    }
+
+    if (action === "validate") {
+      if (!target) fail("Missing cue sheet JSON file path.", asJson);
+      const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+      const parsed = cueSheetDocumentSchema.safeParse(raw);
+      if (!parsed.success) fail(`Invalid cue sheet JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
+      const validation = validateCueSheet(parsed.data);
+      if (asJson) {
+        printJson(validation);
+      } else {
+        process.stdout.write(
+          `${validation.valid ? "VALID" : "INVALID"} · ${validation.cueCount} cues · ${formatCueDuration(validation.totalDurationSeconds)} · ISWC ${validation.iswcCoveragePercent}%\n`,
+        );
+        for (const err of validation.errors) {
+          process.stdout.write(`  ERROR   ${err.code}${err.cueIndex !== undefined ? ` (cue #${err.cueIndex + 1})` : ""}\n`);
+        }
+        for (const warn of validation.warnings) {
+          process.stdout.write(`  WARNING ${warn.code}${warn.cueIndex !== undefined ? ` (cue #${warn.cueIndex + 1})` : ""}\n`);
+        }
+      }
+      if (!validation.valid) process.exit(2);
+      return;
+    }
+
+    if (action === "export") {
+      if (!target) fail("Missing cue sheet JSON file path.", asJson);
+      const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+      const parsed = cueSheetDocumentSchema.safeParse(raw);
+      if (!parsed.success) fail(`Invalid cue sheet JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
+      const validation = validateCueSheet(parsed.data);
+      if (!validation.valid) {
+        fail(`Cannot export invalid cue sheet: ${validation.errors.map((e) => e.code).join(", ")}`, asJson, 2);
+      }
+      const lang = strFlag(flags, "lang") === "en" ? "en" : "fr";
+      const csv = buildSocanCueSheetCsv(parsed.data, lang);
+      const outPath = strFlag(flags, "out");
+      if (outPath) {
+        writeFileSync(outPath, csv, "utf8");
+        if (asJson) {
+          printJson({ ok: true, writtenTo: outPath, cueCount: validation.cueCount, warnings: validation.warnings });
+        } else {
+          process.stdout.write(`Exported SOCAN CSV (${validation.cueCount} cues) -> ${outPath}\n`);
+        }
+      } else {
+        process.stdout.write(`${csv}\n`);
+      }
+      return;
+    }
+
+    if (action === "submit") {
+      if (!target) fail("Missing cue sheet JSON file path.", asJson);
+      const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+      const parsed = cueSheetDocumentSchema.safeParse(raw);
+      if (!parsed.success) fail(`Invalid cue sheet JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
+      const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
+      if (!creds.apiKey) {
+        fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login --key palindrom_producer_...`.", asJson);
+      }
+      const res = await submitCueSheet(parsed.data, { apiKey: creds.apiKey, apiUrl: creds.apiUrl });
+      if (!res.ok) fail(`HTTP ${res.status}: ${res.error}`, asJson);
+      if (asJson) {
+        printJson(res.data);
+      } else {
+        process.stdout.write(
+          `Sealed cue sheet ${res.data.sheetId} (${res.data.fingerprintCode}) · ${res.data.cueCount} cues\nProof: ${res.data.proofUrl}\n`,
+        );
+      }
+      return;
+    }
+
+    fail(`Unknown cue subcommand "${action ?? ""}".`, asJson);
+  }
+
+  if (domain === "venue") {
+    if (action === "parse") {
+      if (!target) fail("Missing box-office CSV/TSV file path.", asJson);
+      const content = readFileSync(target, "utf8");
+      const today = strFlag(flags, "today") ?? new Date().toISOString().slice(0, 10);
+      const res = parseBoxOfficeReportCsv(content, {
+        today,
+        taxesIncluded: boolFlag(flags, "taxes-included"),
+        associationMember: boolFlag(flags, "association-member"),
+      });
+      if (!res.ok) fail(res.error, asJson, 2);
+      const outPath = strFlag(flags, "out");
+      if (outPath) {
+        writeFileSync(outPath, `${JSON.stringify(res.report, null, 2)}\n`, "utf8");
+      }
+      if (asJson) {
+        printJson({ ...res.report, writtenTo: outPath ?? null });
+      } else if (outPath) {
+        process.stdout.write(
+          `Parsed ${res.report.concerts.length} past concerts (taxes: ${res.report.taxes}, est. total: $${res.report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD) -> ${outPath}\n`,
+        );
+      } else {
+        printJson(res.report);
+      }
+      return;
+    }
+
+    if (action === "submit") {
+      if (!target) fail("Missing parsed venue concerts JSON file path.", asJson);
+      const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+      const parsed = venueConcertsDocumentSchema.safeParse(raw);
+      if (!parsed.success) fail(`Invalid concerts JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
+      const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
+      if (!creds.apiKey) {
+        fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login --key palindrom_venue_...`.", asJson);
+      }
+      const res = await submitVenueConcerts(parsed.data.concerts, { apiKey: creds.apiKey, apiUrl: creds.apiUrl });
+      if (!res.ok) fail(`HTTP ${res.status}: ${res.error}`, asJson);
+      if (asJson) {
+        printJson(res.data);
+      } else {
+        process.stdout.write(
+          `Submitted concerts: ${res.data.added} added, ${res.data.skippedExisting} existing, ${res.data.skippedUpcoming} upcoming.\n`,
+        );
+      }
+      return;
+    }
+
+    fail(`Unknown venue subcommand "${action ?? ""}".`, asJson);
+  }
+
+  fail(`Unknown command "${domain}". Run \`palindrom --help\`.`, asJson);
+}
+
+// Run when executed directly as a CLI binary.
+const entryFile = process.argv[1] ?? "";
+if (entryFile.endsWith("cli.js") || entryFile.endsWith("cli.ts")) {
+  void runCli(process.argv.slice(2)).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    process.stderr.write(`Error: ${message}\n`);
+    process.exit(1);
+  });
+}

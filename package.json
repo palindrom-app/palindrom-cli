@@ -1,0 +1,55 @@
+{
+  "name": "@palindrom-app/cli",
+  "version": "0.1.0",
+  "description": "Local-first CLI & MCP server for AV cue sheets (Pro Tools, EDL, FCPXML, Resolve) and venue box-office reports — Palindrom",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "packageManager": "pnpm@12.23.0",
+  "bin": {
+    "palindrom": "./dist/cli.js",
+    "palindrom-cue": "./dist/cue-bin.js",
+    "palindrom-venue": "./dist/venue-bin.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "esbuild src/cli.ts src/cue-bin.ts src/venue-bin.ts --bundle --platform=node --target=node22 --format=esm --outdir=dist --banner:js=\"#!/usr/bin/env node\" && chmod +x dist/cli.js dist/cue-bin.js dist/venue-bin.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "dev": "tsx src/cli.ts"
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "esbuild": "^0.25.12",
+    "tsx": "^4.21.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/palindrom-app/palindrom-cli.git"
+  },
+  "keywords": [
+    "palindrom",
+    "cue-sheet",
+    "socan",
+    "cisac",
+    "pro-tools",
+    "edl",
+    "fcpxml",
+    "davinci-resolve",
+    "mcp",
+    "cli",
+    "music-royalties"
+  ]
+}
