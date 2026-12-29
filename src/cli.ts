@@ -1,5 +1,6 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   clearLocalConfig,
   DEFAULT_API_URL,
@@ -441,9 +442,9 @@ export async function runCli(argv: readonly string[]): Promise<void> {
   fail(`Unknown command "${domain}". Run \`palindrom --help\`.`, asJson);
 }
 
-// Run when executed directly as a CLI binary.
-const entryFile = process.argv[1] ?? "";
-if (entryFile.endsWith("cli.js") || entryFile.endsWith("cli.ts")) {
+// Run when executed directly. npm starts the binary through a link named `palindrom`: compare real paths, not names.
+const entryFile = process.argv[1];
+if (entryFile && realpathSync(entryFile) === realpathSync(fileURLToPath(import.meta.url))) {
   void runCli(process.argv.slice(2)).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`Error: ${message}\n`);

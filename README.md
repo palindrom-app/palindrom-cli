@@ -16,7 +16,7 @@ npx @palindrom-app/cli --help
 pnpm install && pnpm run build
 ```
 
-## AV Post-Production (`palindrom cue` / `palindrom-cue`)
+## AV Post-Production (`palindrom cue`)
 
 Supported local exports (no media upload):
 - **Pro Tools Session Info `.txt`** (`File → Export → Session Info as Text…` with Track EDL)
@@ -39,7 +39,7 @@ export PALINDROM_API_KEY="palindrom_producer_..."
 palindrom cue submit cue-sheet.json
 ```
 
-## Venues (`palindrom venue` / `palindrom-venue`)
+## Venues (`palindrom venue`)
 
 Parses Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, and Zeffy **CSV, TSV, and Excel `.xlsx`** reports **in memory locally**, stripping all ticket buyer PII and estimating SOCAN Tariff 4.A (2025–2027) + Ré:Sonne fees.
 
