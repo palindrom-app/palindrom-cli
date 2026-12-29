@@ -1,4 +1,5 @@
 import { SOCIETY_KEY_PREFIX } from "../client.js";
+import { callPalindrom } from "../safety/request.js";
 import type { MemberPart } from "./split.js";
 
 export type SocietyMember = {
@@ -19,17 +20,7 @@ export const MAX_REQUEST_BYTES = 4_000_000;
 
 async function call(api: SocietyApi, path: string, body?: string): Promise<Record<string, unknown>> {
   if (!api.apiKey.startsWith(SOCIETY_KEY_PREFIX)) throw new Error(`Expected a society key starting with "${SOCIETY_KEY_PREFIX}".`);
-  const url = new URL(`${api.apiUrl.replace(/\/+$/, "")}${path}`);
-  // Statements hold names and amounts: never in clear, except to this machine (tests).
-  if (url.protocol !== "https:" && !["localhost", "127.0.0.1"].includes(url.hostname)) throw new Error("The Palindrom URL must use https.");
-  const response = await (api.fetchImpl ?? fetch)(url, {
-    method: body === undefined ? "GET" : "POST",
-    headers: { Authorization: `Bearer ${api.apiKey}`, "Content-Type": "application/json" },
-    body,
-    redirect: "error",
-    signal: AbortSignal.timeout(300_000),
-  });
-  const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
+  const { response, json } = await callPalindrom(api, path, { body, timeoutMs: 300_000 });
   if (!response.ok || !json) throw new Error(typeof json?.error === "string" ? json.error : `HTTP ${response.status}`);
   return json;
 }

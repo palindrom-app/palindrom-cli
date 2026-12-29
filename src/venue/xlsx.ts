@@ -1,4 +1,5 @@
 import { inflateRawSync } from "node:zlib";
+import { xmlElements } from "../safety/xml.js";
 
 /*
  * Zero-dependency `.xlsx` reader using Node's built-in `node:zlib` (same zip-bomb-guarded model as Palindrom).
@@ -9,6 +10,10 @@ const EOCD_SIGNATURE = 0x06054b50;
 const CENTRAL_DIR_SIGNATURE = 0x02014b50;
 const LOCAL_FILE_SIGNATURE = 0x04034b50;
 const MAX_UNCOMPRESSED_BYTES = 128 * 1024 * 1024;
+/** Excel's own limit (column XFD). */
+const MAX_COLUMNS = 16_384;
+/** Rows × columns, empty cells included. */
+const MAX_CELLS = 10_000_000;
 
 type ZipEntryMeta = {
   method: number;
@@ -103,21 +108,21 @@ function decodeXmlEntities(input: string): string {
     .replace(/&amp;/g, "&");
 }
 
+/** Text of a cell or shared string, in one or several `<t>`. */
+function joinText(xml: string): string {
+  let text = "";
+  for (const { body } of xmlElements(xml, "t")) text += decodeXmlEntities(body);
+  return text;
+}
+
+/** Cells point here by position: one string missed would move every value after it to another line. */
 function parseSharedStrings(xml: string | undefined): string[] {
   if (!xml) return [];
   const strings: string[] = [];
-  const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/g;
-  const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
-  let siMatch: RegExpExecArray | null;
-  while ((siMatch = siRe.exec(xml)) !== null) {
-    const inner = siMatch[1]!.replace(/<rPh\b[^>]*>[\s\S]*?<\/rPh>/g, "");
-    let combined = "";
-    let tMatch: RegExpExecArray | null;
-    tRe.lastIndex = 0;
-    while ((tMatch = tRe.exec(inner)) !== null) {
-      combined += decodeXmlEntities(tMatch[1]!);
-    }
-    strings.push(combined);
+  for (const { body } of xmlElements(xml, "si")) {
+    // Without the phonetic hints (`<rPh>`), always after the text.
+    const phonetic = body.search(/<rPh[\s>]/);
+    strings.push(joinText(phonetic < 0 ? body : body.slice(0, phonetic)));
   }
   return strings;
 }
@@ -129,7 +134,7 @@ function parseDateStyleIndices(stylesXml: string | undefined): Set<number> {
   if (!stylesXml) return dateStyles;
 
   const customDateFmtIds = new Set<number>();
-  const numFmtRe = /<numFmt\b([^>]*)\/?>/g;
+  const numFmtRe = /<numFmt\b([^<>]*)>/g;
   let m: RegExpExecArray | null;
   while ((m = numFmtRe.exec(stylesXml)) !== null) {
     const attrs = m[1]!;
@@ -140,12 +145,12 @@ function parseDateStyleIndices(stylesXml: string | undefined): Set<number> {
     if (/[ymd]/.test(code) && !/\[h\]/.test(code)) customDateFmtIds.add(Number(idMatch[1]));
   }
 
-  const cellXfsMatch = /<cellXfs\b[^>]*>([\s\S]*?)<\/cellXfs>/.exec(stylesXml);
-  if (!cellXfsMatch) return dateStyles;
+  const cellXfs = xmlElements(stylesXml, "cellXfs").next().value;
+  if (!cellXfs) return dateStyles;
 
-  const xfRe = /<xf\b([^>]*)\/?>/g;
+  const xfRe = /<xf\b([^<>]*)>/g;
   let idx = 0;
-  while ((m = xfRe.exec(cellXfsMatch[1]!)) !== null) {
+  while ((m = xfRe.exec(cellXfs.body)) !== null) {
     const fmtIdMatch = /numFmtId="(\d+)"/.exec(m[1]!);
     const fmtId = fmtIdMatch ? Number(fmtIdMatch[1]) : 0;
     if (BUILTIN_DATE_FMT_IDS.has(fmtId) || customDateFmtIds.has(fmtId)) dateStyles.add(idx);
@@ -172,7 +177,7 @@ function findFirstWorksheetXml(zip: { readEntry(name: string): Buffer | undefine
   const wbXml = zip.readEntry("xl/workbook.xml")?.toString("utf8");
   const relsXml = zip.readEntry("xl/_rels/workbook.xml.rels")?.toString("utf8");
   if (wbXml && relsXml) {
-    const sheetRe = /<sheet\b([^>]*)\/?>/g;
+    const sheetRe = /<sheet\b([^<>]*)>/g;
     let firstRelId: string | null = null;
     let firstVisibleRelId: string | null = null;
     let sheetMatch: RegExpExecArray | null;
@@ -188,7 +193,7 @@ function findFirstWorksheetXml(zip: { readEntry(name: string): Buffer | undefine
     }
     const targetRelId = firstVisibleRelId ?? firstRelId;
     if (targetRelId) {
-      const relRe = /<Relationship\b([^>]*)\/?>/g;
+      const relRe = /<Relationship\b([^<>]*)>/g;
       let relMatch: RegExpExecArray | null;
       while ((relMatch = relRe.exec(relsXml)) !== null) {
         const attrs = relMatch[1]!;
@@ -216,21 +221,14 @@ export function parseXlsxTable(buffer: Buffer): { headers: string[]; rows: Recor
   const sheetXml = findFirstWorksheetXml(zip);
 
   const rawRows: Array<Map<number, string>> = [];
-  const rowRe = /<row\b[^>]*>([\s\S]*?)<\/row>/g;
-  const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g;
-
-  let rowMatch: RegExpExecArray | null;
-  while ((rowMatch = rowRe.exec(sheetXml)) !== null) {
+  for (const row of xmlElements(sheetXml, "row")) {
     const cells = new Map<number, string>();
     let colFallback = 0;
-    let cellMatch: RegExpExecArray | null;
-    cellRe.lastIndex = 0;
 
-    while ((cellMatch = cellRe.exec(rowMatch[1]!)) !== null) {
-      const attrs = cellMatch[1]!;
-      const body = cellMatch[2] ?? "";
+    for (const { attrs, body } of xmlElements(row.body, "c")) {
       const refMatch = /\br="([A-Z]+)\d+"/.exec(attrs);
       const colIndex = refMatch ? columnLettersToIndex(refMatch[1]!) : colFallback;
+      if (colIndex >= MAX_COLUMNS) throw new Error("Invalid .xlsx file: too many columns.");
       colFallback = colIndex + 1;
 
       const typeMatch = /\bt="([^"]+)"/.exec(attrs);
@@ -240,15 +238,16 @@ export function parseXlsxTable(buffer: Buffer): { headers: string[]; rows: Recor
 
       let value = "";
       if (cellType === "inlineStr") {
-        const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g;
-        let tMatch: RegExpExecArray | null;
-        while ((tMatch = tRe.exec(body)) !== null) value += decodeXmlEntities(tMatch[1]!);
+        value = joinText(body);
       } else {
-        const vMatch = /<v>([\s\S]*?)<\/v>/.exec(body);
-        if (!vMatch) continue;
-        const rawVal = decodeXmlEntities(vMatch[1]!);
-        if (cellType === "s") value = sharedStrings[Number(rawVal)] ?? "";
-        else if (cellType === "b") value = rawVal === "1" ? "true" : "false";
+        const found = xmlElements(body, "v").next().value;
+        if (!found || found.selfClosing) continue;
+        const rawVal = decodeXmlEntities(found.body);
+        if (cellType === "s") {
+          const shared = /^\d+$/.test(rawVal.trim()) ? sharedStrings[Number(rawVal)] : undefined;
+          if (shared === undefined) throw new Error("Damaged .xlsx file: a cell points to a missing text.");
+          value = shared;
+        } else if (cellType === "b") value = rawVal === "1" ? "true" : "false";
         else if (cellType === "n" && dateStyles.has(styleIdx)) value = excelSerialToIsoDate(Number(rawVal)) ?? rawVal;
         else value = rawVal;
       }
@@ -265,6 +264,8 @@ export function parseXlsxTable(buffer: Buffer): { headers: string[]; rows: Recor
   for (const row of rawRows) {
     for (const col of row.keys()) if (col > maxCol) maxCol = col;
   }
+
+  if (rawRows.length * (maxCol + 1) > MAX_CELLS) throw new Error(".xlsx file has too many cells.");
 
   const seen = new Map<string, number>();
   const headers: string[] = [];

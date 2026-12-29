@@ -1,5 +1,6 @@
-import { readFileSync, writeFileSync } from "node:fs";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   clearLocalConfig,
   DEFAULT_API_URL,
@@ -13,7 +14,12 @@ import {
 import { formatCueDuration } from "./cue/normalize.js";
 import { extractCueSheet, type SupportedCueFormat } from "./cue/parsers.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "./cue/validate.js";
-import { startMcpStdioServer } from "./mcp/server.js";
+import { startMcpStdioServer } from "./mcp/stdio.js";
+import { readInputFile } from "./safety/files.js";
+import { createTrackFilter } from "./safety/filter.js";
+import { readSecret } from "./safety/prompt.js";
+import { assertSecureUrl } from "./safety/request.js";
+import { printable } from "./safety/text.js";
 import {
   cueSheetDocumentSchema,
   PALINDROM_PROFILES,
@@ -91,19 +97,21 @@ Usage:
                               [--api-url <url>] [--json]
 
   palindrom society members [--json]
-  palindrom society approve <id> | refuse <id>
+  palindrom society approve <id> [<id> ...] | refuse <id> [<id> ...]
   palindrom society check <file.csv|xlsx> --member-column <name> [--json]
   palindrom society send <file.csv|xlsx> --member-column <name> [--json]
   palindrom society watch <dir> --member-column <name> [--once] [--interval <seconds>] [--json]
 
   palindrom mcp [--profile producer|venue]
-  palindrom auth login --key <palindrom_producer_...|palindrom_venue_...|palindrom_society_...> [--api-url <url>]
+  palindrom auth login [--api-url <url>]        (asks for the key without showing it, or reads it: < key.txt)
   palindrom auth status [--json]
   palindrom auth logout
 
 Environment:
   PALINDROM_API_KEY   Scoped key (palindrom_producer_..., palindrom_venue_... or palindrom_society_...)
   PALINDROM_API_URL   Palindrom server URL (default: ${DEFAULT_API_URL})
+  PALINDROM_OUTPUT_DIR   Folder where the MCP server may write CSV files (default: home folder)
+  PALINDROM_MCP_SUBMIT   "allow": the MCP server submits without asking you first
 `);
 }
 
@@ -115,7 +123,7 @@ function fail(message: string, asJson: boolean, code = 1): never {
   if (asJson) {
     process.stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`);
   } else {
-    process.stderr.write(`Error: ${message}\n`);
+    process.stderr.write(`Error: ${printable(message)}\n`);
   }
   process.exit(code);
 }
@@ -138,7 +146,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     return;
   }
 
-  const [domain, action, target] = positionals;
+  const [domain, action, target, ...others] = positionals;
 
   if (domain === "mcp") {
     const rawProfile = strFlag(flags, "profile");
@@ -155,11 +163,14 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
   if (domain === "auth") {
     if (action === "login") {
-      const apiKey = strFlag(flags, "key");
-      if (!apiKey) fail("Missing --key <palindrom_producer_...|palindrom_venue_...|palindrom_society_...>.", asJson);
+      const visible = strFlag(flags, "key");
+      if (visible) process.stderr.write("Warning: --key stays in your shell history. Next time, run `palindrom auth login` alone.\n");
+      const apiKey = visible ?? (await readSecret("Palindrom API key (hidden): "));
+      if (!apiKey) fail("Missing API key: palindrom_producer_..., palindrom_venue_... or palindrom_society_...", asJson);
       const detected = keyOwner(apiKey);
       if (!detected) fail("Key must start with palindrom_producer_, palindrom_venue_ or palindrom_society_.", asJson);
       const apiUrl = strFlag(flags, "api-url") ?? DEFAULT_API_URL;
+      assertSecureUrl(apiUrl);
       const savedAt = writeLocalConfig({ apiKey, apiUrl });
       if (asJson) {
         printJson({ ok: true, profile: detected, apiUrl, configPath: savedAt });
@@ -202,7 +213,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
   if (domain === "society") {
     try {
-      process.exitCode = await runSociety(action, target, flags);
+      process.exitCode = await runSociety(action, target, flags, others);
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error), asJson);
     }
@@ -212,7 +223,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
   if (domain === "cue") {
     if (action === "extract") {
       if (!target) fail("Missing input file path (Pro Tools .txt, .edl, .fcpxml, or .csv).", asJson);
-      const content = readFileSync(target, "utf8");
+      const content = readInputFile(target).toString("utf8");
       const fpsRaw = strFlag(flags, "fps");
       const fps = fpsRaw ? Number(fpsRaw) : 24;
       if (!Number.isFinite(fps) || fps <= 0) fail("Invalid --fps value.", asJson);
@@ -221,7 +232,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         format: (strFlag(flags, "format") as SupportedCueFormat | undefined) ?? "auto",
         filename: basename(target),
         fps,
-        trackFilter: trackPattern ? new RegExp(trackPattern, "i") : null,
+        trackFilter: trackPattern ? createTrackFilter(trackPattern) : null,
         productionTitle: strFlag(flags, "title"),
         episodeTitle: strFlag(flags, "episode") ?? null,
         broadcaster: strFlag(flags, "broadcaster") ?? null,
@@ -300,7 +311,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       if (!parsed.success) fail(`Invalid cue sheet JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
       const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
       if (!creds.apiKey) {
-        fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login --key palindrom_producer_...`.", asJson);
+        fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login`.", asJson);
       }
       const res = await submitCueSheet(parsed.data, { apiKey: creds.apiKey, apiUrl: creds.apiUrl });
       if (!res.ok) fail(`HTTP ${res.status}: ${res.error}`, asJson);
@@ -308,7 +319,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         printJson(res.data);
       } else {
         process.stdout.write(
-          `Sealed cue sheet ${res.data.sheetId} (${res.data.fingerprintCode}) · ${res.data.cueCount} cues\nProof: ${res.data.proofUrl}\n`,
+          `${printable(`Sealed cue sheet ${res.data.sheetId} (${res.data.fingerprintCode}) · ${res.data.cueCount} cues`)}\nProof: ${printable(String(res.data.proofUrl))}\n`,
         );
       }
       return;
@@ -350,7 +361,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       if (!parsed.success) fail(`Invalid concerts JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
       const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
       if (!creds.apiKey) {
-        fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login --key palindrom_venue_...`.", asJson);
+        fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login`.", asJson);
       }
       const res = await submitVenueConcerts(parsed.data.concerts, { apiKey: creds.apiKey, apiUrl: creds.apiUrl });
       if (!res.ok) fail(`HTTP ${res.status}: ${res.error}`, asJson);
@@ -370,7 +381,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       const once = boolFlag(flags, "once");
       const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
       if (shouldSubmit && !creds.apiKey) {
-        fail("Missing API key for --submit. Set PALINDROM_API_KEY or run `palindrom auth login --key palindrom_venue_...`.", asJson);
+        fail("Missing API key for --submit. Set PALINDROM_API_KEY or run `palindrom auth login`.", asJson);
       }
 
       const logOutcome = (outcome: WatchFileOutcome) => {
@@ -379,23 +390,23 @@ export async function runCli(argv: readonly string[]): Promise<void> {
           return;
         }
         if (outcome.status === "error") {
-          process.stderr.write(`[error] ${outcome.file}: ${outcome.error}\n`);
+          process.stderr.write(`[error] ${printable(outcome.file)}: ${printable(outcome.error)}\n`);
           return;
         }
         if (outcome.status === "submitted") {
           process.stdout.write(
-            `[submitted] ${outcome.file}: ${outcome.submission?.added ?? 0} added, ${outcome.submission?.skippedExisting ?? 0} existing\n`,
+            `[submitted] ${printable(outcome.file)}: ${outcome.submission?.added ?? 0} added, ${outcome.submission?.skippedExisting ?? 0} existing\n`,
           );
         } else if (outcome.status === "needs_tax_confirmation") {
           process.stdout.write(
-            `[skipped] ${outcome.file}: column "${outcome.report.amountColumn}" has unknown tax inclusion. Re-run with --taxes-included if GST/QST are included.\n`,
+            `[skipped] ${printable(outcome.file)}: column "${printable(outcome.report.amountColumn)}" has unknown tax inclusion. Re-run with --taxes-included if GST/QST are included.\n`,
           );
         } else if (outcome.status === "parsed") {
           process.stdout.write(
-            `[parsed] ${outcome.file}: ${outcome.report.concerts.length} past concerts (est. $${outcome.report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD)\n`,
+            `[parsed] ${printable(outcome.file)}: ${outcome.report.concerts.length} past concerts (est. $${outcome.report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD)\n`,
           );
         } else {
-          process.stdout.write(`[skipped] ${outcome.file}: no past concerts (${outcome.report.upcoming} upcoming)\n`);
+          process.stdout.write(`[skipped] ${printable(outcome.file)}: no past concerts (${outcome.report.upcoming} upcoming)\n`);
         }
       };
 
@@ -441,12 +452,12 @@ export async function runCli(argv: readonly string[]): Promise<void> {
   fail(`Unknown command "${domain}". Run \`palindrom --help\`.`, asJson);
 }
 
-// Run when executed directly as a CLI binary.
-const entryFile = process.argv[1] ?? "";
-if (entryFile.endsWith("cli.js") || entryFile.endsWith("cli.ts")) {
+// Run when executed directly. npm starts the binary through a link named `palindrom`: compare real paths, not names.
+const entryFile = process.argv[1];
+if (entryFile && realpathSync(entryFile) === realpathSync(fileURLToPath(import.meta.url))) {
   void runCli(process.argv.slice(2)).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`Error: ${message}\n`);
+    process.stderr.write(`Error: ${printable(message)}\n`);
     process.exit(1);
   });
 }

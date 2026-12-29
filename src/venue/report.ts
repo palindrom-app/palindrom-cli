@@ -1,6 +1,6 @@
-import { readFileSync } from "node:fs";
 import { normalizeText, parseIsoDate } from "../cue/normalize.js";
-import { parseDelimitedTable } from "../cue/parsers.js";
+import { readInputFile } from "../safety/files.js";
+import { parseDelimited } from "../society/split.js";
 import type { VenueConcertItem } from "../types.js";
 import { parseXlsxTable } from "./xlsx.js";
 
@@ -140,7 +140,7 @@ function dayOrder(dates: readonly string[]): DayOrder | null {
 }
 
 function splitDateTime(value: string): { day: string; time: string } {
-  const match = /^(\S+?)(?:[T\s]+(\d{1,2}\s?[:h].*))?$/i.exec(value.trim());
+  const match = /^(\S+?)(?:[T\s]+(\d{1,2}\s?[:h].*))?$/i.exec(value.trim().slice(0, 100));
   return { day: match?.[1] ?? "", time: match?.[2] ?? "" };
 }
 
@@ -229,6 +229,10 @@ export function parseBoxOfficeReportTable(
       return { ok: false, error: "Ambiguous date format (DD/MM vs MM/DD cannot be determined safely)." };
     }
     const artist = (row[showColumn] ?? "").trim().slice(0, 200);
+    // Last barrier: an email address here means that the columns are mixed up.
+    if (/[^\s@]@[^\s@]/.test(artist)) {
+      return { ok: false, error: `The "${showColumn}" column contains an email address: check the file, its columns look shifted.` };
+    }
     const artistKey = normalizeText(artist);
     const amount = parseDecimal(row[amountColumn.column]);
     if (!performedOn || !artistKey || amount === null) {
@@ -292,7 +296,14 @@ export function parseBoxOfficeReportCsv(
   content: string,
   options: { today: string; taxesIncluded?: boolean; associationMember?: boolean },
 ): { ok: true; report: ParsedVenueReport } | { ok: false; error: string } {
-  return parseBoxOfficeReportTable(parseDelimitedTable(content), options);
+  try {
+    // Strict on purpose: in a shifted or badly quoted line, a buyer's name can land in the artist column.
+    const { headers, rows } = parseDelimited(content);
+    const records = rows.map((row) => Object.fromEntries(headers.map((header, index) => [header, row[index]!])));
+    return parseBoxOfficeReportTable({ headers, rows: records }, options);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : "Invalid report." };
+  }
 }
 
 /** Parses a local `.csv`, `.tsv`, `.txt`, or `.xlsx` box-office report in memory without exposing buyer PII. */
@@ -302,11 +313,11 @@ export function parseBoxOfficeReportFile(
 ): { ok: true; report: ParsedVenueReport } | { ok: false; error: string } {
   if (/\.xlsx$/i.test(filePath)) {
     try {
-      const table = parseXlsxTable(readFileSync(filePath));
+      const table = parseXlsxTable(readInputFile(filePath));
       return parseBoxOfficeReportTable(table, options);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "Invalid .xlsx file." };
     }
   }
-  return parseBoxOfficeReportCsv(readFileSync(filePath, "utf8"), options);
+  return parseBoxOfficeReportCsv(readInputFile(filePath).toString("utf8"), options);
 }

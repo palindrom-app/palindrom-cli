@@ -1,6 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { callPalindrom } from "./safety/request.js";
 import type { CueSheetDocument, PalindromProfile, VenueConcertItem } from "./types.js";
 
 export const DEFAULT_API_URL = "https://app.palindrom.ca";
@@ -97,9 +98,6 @@ export async function submitCueSheet(
       error: `Expected a producer API key starting with "${PRODUCER_KEY_PREFIX}".`,
     };
   }
-  const fetchFn = options.fetchImpl ?? fetch;
-  const endpoint = `${options.apiUrl.replace(/\/+$/, "")}/api/producers/cue-sheets`;
-
   // Strip local-only NLE provenance fields before transmitting over HTTPS.
   const payload = {
     productionTitle: doc.productionTitle,
@@ -121,17 +119,8 @@ export async function submitCueSheet(
     })),
   };
 
-  const response = await fetchFn(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${options.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-  });
-
-  const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!response.ok) {
+  const { response, json } = await callPalindrom(options, "/api/producers/cue-sheets", { body: JSON.stringify(payload) });
+  if (!response.ok || !json) {
     return {
       ok: false,
       status: response.status,
@@ -159,9 +148,6 @@ export async function submitVenueConcerts(
       error: `Expected a venue ticketing API key starting with "${VENUE_KEY_PREFIX}".`,
     };
   }
-  const fetchFn = options.fetchImpl ?? fetch;
-  const endpoint = `${options.apiUrl.replace(/\/+$/, "")}/api/venues/ticketing`;
-
   const payload = {
     concerts: concerts.map((c) => ({
       artist: c.artist,
@@ -173,17 +159,8 @@ export async function submitVenueConcerts(
     })),
   };
 
-  const response = await fetchFn(endpoint, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${options.apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify(payload),
-  });
-
-  const json = (await response.json().catch(() => null)) as Record<string, unknown> | null;
-  if (!response.ok) {
+  const { response, json } = await callPalindrom(options, "/api/venues/ticketing", { body: JSON.stringify(payload) });
+  if (!response.ok || !json) {
     return {
       ok: false,
       status: response.status,

@@ -1,9 +1,11 @@
-import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
-import { createInterface } from "node:readline";
-import { detectProfileFromApiKey, resolveCredentials, submitCueSheet, submitVenueConcerts } from "../client.js";
+import { resolveCredentials, submitCueSheet, submitVenueConcerts } from "../client.js";
 import { extractCueSheet, type SupportedCueFormat } from "../cue/parsers.js";
+import { formatCueDuration } from "../cue/normalize.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "../cue/validate.js";
+import { readInputFile, writeAssistantCsv } from "../safety/files.js";
+import { createTrackFilter } from "../safety/filter.js";
+import { printable } from "../safety/text.js";
 import { cueSheetDocumentSchema, type PalindromProfile, venueConcertsDocumentSchema } from "../types.js";
 import { parseBoxOfficeReportFile } from "../venue/report.js";
 import { VERSION } from "../version.js";
@@ -16,17 +18,33 @@ import { VERSION } from "../version.js";
  */
 
 const SERVER_INFO = { name: "palindrom-cli", version: VERSION };
-const PROTOCOL_VERSION = "2024-11-05";
+/** Newest last: a client gets the newest one it can know. Asking the person a question (elicitation) needs 2025-06-18. */
+const PROTOCOL_VERSIONS = ["2024-11-05", "2025-06-18", "2025-11-25"];
+
+export type McpOptions = {
+  apiKey?: string;
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+  /** Asks the PERSON, not the assistant. Missing when their client cannot. */
+  confirm?: (message: string) => Promise<boolean>;
+};
 
 export type McpToolDef = {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  /** Lets the client warn the person before a tool that sends something. */
+  annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };
 };
+
+const LOCAL_READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+const LOCAL_WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
+const SENDS_DATA = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
 const PRODUCER_TOOLS: readonly McpToolDef[] = [
   {
     name: "palindrom_cue_extract",
+    annotations: LOCAL_READ,
     description:
       "Deterministically extracts music cues (exact timecodes and durations) from a local Pro Tools Session Info .txt, CMX 3600 .edl, FCPXML/Premiere .xml, or DaVinci Resolve/Reaper .csv file. Runs 100% locally; no media files ever leave the workstation.",
     inputSchema: {
@@ -46,6 +64,7 @@ const PRODUCER_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: "palindrom_cue_validate",
+    annotations: LOCAL_READ,
     description:
       "Validates a cue sheet JSON object against SOCAN / CISAC structural rules and reports exact errors, missing composers, and missing ISWCs.",
     inputSchema: {
@@ -58,6 +77,7 @@ const PRODUCER_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: "palindrom_cue_export_csv",
+    annotations: LOCAL_WRITE,
     description:
       "Generates a SOCAN / RapidCue ready CSV cue sheet 100% offline. Optionally writes it to outputPath on disk.",
     inputSchema: {
@@ -65,13 +85,14 @@ const PRODUCER_TOOLS: readonly McpToolDef[] = [
       properties: {
         document: { type: "object", description: "Validated CueSheetDocument JSON object." },
         lang: { type: "string", enum: ["fr", "en"] },
-        outputPath: { type: "string", description: "Optional file path where the CSV should be written." },
+        outputPath: { type: "string", description: "Optional path of a NEW .csv file, inside the home folder (or PALINDROM_OUTPUT_DIR). Never replaces an existing file." },
       },
       required: ["document"],
     },
   },
   {
     name: "palindrom_cue_submit",
+    annotations: SENDS_DATA,
     description:
       "Submits a human-approved cue sheet JSON to Palindrom (`POST /api/producers/cue-sheets`) for Ed25519 cryptographic sealing and opt-in publisher sharing. Requires a `palindrom_producer_...` API key.",
     inputSchema: {
@@ -87,6 +108,7 @@ const PRODUCER_TOOLS: readonly McpToolDef[] = [
 const VENUE_TOOLS: readonly McpToolDef[] = [
   {
     name: "palindrom_venue_parse_report",
+    annotations: LOCAL_READ,
     description:
       "Parses a local box-office CSV/TSV/XLSX report (Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, Zeffy) entirely in memory, stripping all ticket buyer PII and estimating SOCAN Tariff 4.A + Ré:Sonne fees.",
     inputSchema: {
@@ -108,6 +130,7 @@ const VENUE_TOOLS: readonly McpToolDef[] = [
   },
   {
     name: "palindrom_venue_submit",
+    annotations: SENDS_DATA,
     description:
       "Submits non-PII, human-approved past concerts to Palindrom (`POST /api/venues/ticketing`). Requires a `palindrom_venue_...` API key.",
     inputSchema: {
@@ -137,11 +160,36 @@ export function listToolsForProfile(profile: PalindromProfile): readonly McpTool
   return profile === "producer" ? PRODUCER_TOOLS : VENUE_TOOLS;
 }
 
+const PREVIEW_LINES = 15;
+function preview(lines: readonly string[]): string[] {
+  const shown = lines.slice(0, PREVIEW_LINES).map((line) => `- ${line}`);
+  return lines.length > PREVIEW_LINES ? [...shown, `… and ${lines.length - PREVIEW_LINES} more`] : shown;
+}
+
+/**
+ * Nothing leaves before a person agrees: the assistant may have been misled by text hidden in a file. Returns the refusal,
+ * or null to go on. PALINDROM_MCP_SUBMIT=allow, set by the person in their client's settings, skips the question.
+ */
+async function askPerson(options: McpOptions | undefined, lines: readonly string[]): Promise<{ isError: true; data: unknown } | null> {
+  if (process.env.PALINDROM_MCP_SUBMIT?.trim() === "allow") return null;
+  if (!options?.confirm) {
+    return {
+      isError: true,
+      data: {
+        error:
+          "Nothing was sent. This client cannot ask the user to approve a submission. Save the document as JSON and tell the user to run `palindrom cue submit <file>` or `palindrom venue submit <file>` themselves. Do not run it for them.",
+      },
+    };
+  }
+  if (await options.confirm(lines.map(printable).join("\n"))) return null;
+  return { isError: true, data: { error: "Nothing was sent: the user did not approve." } };
+}
+
 export async function callMcpTool(
   profile: PalindromProfile,
   name: string,
   args: Record<string, unknown>,
-  options?: { apiKey?: string; apiUrl?: string; fetchImpl?: typeof fetch },
+  options?: McpOptions,
 ): Promise<{ isError?: boolean; data: unknown }> {
   const allowed = listToolsForProfile(profile).some((t) => t.name === name);
   if (!allowed) {
@@ -154,11 +202,8 @@ export async function callMcpTool(
   if (name === "palindrom_cue_extract") {
     const filePath = typeof args.filePath === "string" ? args.filePath : "";
     if (!filePath) return { isError: true, data: { error: "filePath is required." } };
-    const content = readFileSync(filePath, "utf8");
-    let trackFilter: RegExp | null = null;
-    if (typeof args.trackRegex === "string" && args.trackRegex.trim()) {
-      trackFilter = new RegExp(args.trackRegex, "i");
-    }
+    const content = readInputFile(filePath).toString("utf8");
+    const trackFilter = typeof args.trackRegex === "string" && args.trackRegex.trim() ? createTrackFilter(args.trackRegex) : null;
     const result = extractCueSheet(content, {
       format: (args.format as SupportedCueFormat | undefined) ?? "auto",
       filename: basename(filePath),
@@ -192,8 +237,8 @@ export async function callMcpTool(
     const lang = args.lang === "en" ? "en" : "fr";
     const csv = buildSocanCueSheetCsv(parsed.data, lang);
     if (typeof args.outputPath === "string" && args.outputPath.trim()) {
-      writeFileSync(args.outputPath, csv, "utf8");
-      return { data: { writtenTo: args.outputPath, cueCount: parsed.data.cues.length, warnings: validation.warnings } };
+      const writtenTo = writeAssistantCsv(args.outputPath, csv);
+      return { data: { writtenTo, cueCount: parsed.data.cues.length, warnings: validation.warnings } };
     }
     return { data: { csv, cueCount: parsed.data.cues.length, warnings: validation.warnings } };
   }
@@ -207,6 +252,13 @@ export async function callMcpTool(
     if (!creds.apiKey) {
       return { isError: true, data: { error: "Missing PALINDROM_API_KEY (palindrom_producer_...)." } };
     }
+    const refusal = await askPerson(options, [
+      `Submit and seal this cue sheet on ${creds.apiUrl}?`,
+      `Production: ${parsed.data.productionTitle || "(no title)"}`,
+      `${parsed.data.cues.length} cues, ${formatCueDuration(parsed.data.cues.reduce((sum, cue) => sum + cue.durationSeconds, 0))}`,
+      ...preview(parsed.data.cues.map((cue) => `${cue.cueTitle} (${formatCueDuration(cue.durationSeconds)})${cue.composer ? `, ${cue.composer}` : ""}`)),
+    ]);
+    if (refusal) return refusal;
     const res = await submitCueSheet(parsed.data, {
       apiKey: creds.apiKey,
       apiUrl: creds.apiUrl,
@@ -236,6 +288,15 @@ export async function callMcpTool(
     if (!creds.apiKey) {
       return { isError: true, data: { error: "Missing PALINDROM_API_KEY (palindrom_venue_...)." } };
     }
+    const refusal = await askPerson(options, [
+      `Send these ${parsed.data.concerts.length} concerts to ${creds.apiUrl}?`,
+      ...preview(
+        parsed.data.concerts.map(
+          (concert) => `${concert.performedOn} ${concert.artist}: ${concert.isFree ? "free" : `$${concert.amountBeforeTaxes ?? "unknown"} before taxes`}`,
+        ),
+      ),
+    ]);
+    if (refusal) return refusal;
     const res = await submitVenueConcerts(parsed.data.concerts, {
       apiKey: creds.apiKey,
       apiUrl: creds.apiUrl,
@@ -250,7 +311,7 @@ export async function callMcpTool(
 export async function handleJsonRpcMessage(
   profile: PalindromProfile,
   rawMessage: unknown,
-  options?: { apiKey?: string; apiUrl?: string; fetchImpl?: typeof fetch },
+  options?: McpOptions,
 ): Promise<Record<string, unknown> | null> {
   if (!rawMessage || typeof rawMessage !== "object") {
     return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
@@ -265,11 +326,12 @@ export async function handleJsonRpcMessage(
   }
 
   if (method === "initialize") {
+    const wanted = (msg.params as { protocolVersion?: unknown } | undefined)?.protocolVersion;
     return {
       jsonrpc: "2.0",
       id,
       result: {
-        protocolVersion: PROTOCOL_VERSION,
+        protocolVersion: PROTOCOL_VERSIONS.findLast((version) => version <= String(wanted)) ?? PROTOCOL_VERSIONS[0],
         capabilities: { tools: {} },
         serverInfo: SERVER_INFO,
       },
@@ -320,32 +382,4 @@ export async function handleJsonRpcMessage(
   }
 
   return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
-}
-
-/** Starts the stdio MCP loop (newline-delimited JSON-RPC 2.0). */
-export function startMcpStdioServer(explicitProfile?: PalindromProfile): void {
-  const creds = resolveCredentials();
-  const profile = explicitProfile ?? detectProfileFromApiKey(creds.apiKey);
-  if (!profile) {
-    process.stderr.write(
-      "Error: specify --profile producer or --profile venue (or set PALINDROM_API_KEY with palindrom_producer_... or palindrom_venue_...).\n",
-    );
-    process.exit(1);
-  }
-
-  const rl = createInterface({ input: process.stdin, terminal: false });
-  rl.on("line", (line) => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } })}\n`);
-      return;
-    }
-    void handleJsonRpcMessage(profile, parsed).then((reply) => {
-      if (reply) process.stdout.write(`${JSON.stringify(reply)}\n`);
-    });
-  });
 }

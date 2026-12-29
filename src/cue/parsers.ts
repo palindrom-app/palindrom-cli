@@ -1,3 +1,5 @@
+import type { TrackFilter } from "../safety/filter.js";
+import { xmlElements } from "../safety/xml.js";
 import type { CueItem, CueSheetDocument } from "../types.js";
 import { cleanClipTitle, normalizeCueUsageType, normalizeIswc, normalizeText, parseCueDurationSeconds, smpteToSeconds } from "./normalize.js";
 
@@ -7,7 +9,7 @@ export type ExtractCueOptions = {
   format?: SupportedCueFormat;
   filename?: string;
   fps?: number;
-  trackFilter?: RegExp | null;
+  trackFilter?: TrackFilter | null;
   productionTitle?: string;
   episodeTitle?: string | null;
   episodeNumber?: string | null;
@@ -71,7 +73,7 @@ function inferUsageFromContext(trackName: string | null, rawClipName: string): C
  */
 export function parseProToolsSessionText(
   content: string,
-  options: { fps: number; trackFilter: RegExp | null },
+  options: { fps: number; trackFilter: TrackFilter | null },
 ): { sessionName: string | null; cues: CueItem[]; skipped: number } {
   const lines = content.split(/\r?\n/);
   let sessionName: string | null = null;
@@ -170,7 +172,7 @@ export function parseProToolsSessionText(
  */
 export function parseEdl(
   content: string,
-  options: { fps: number; trackFilter: RegExp | null },
+  options: { fps: number; trackFilter: TrackFilter | null },
 ): { title: string | null; cues: CueItem[]; skipped: number } {
   const lines = content.split(/\r?\n/);
   let title: string | null = null;
@@ -274,21 +276,30 @@ function decodeXmlEntities(str: string): string {
     .replace(/&apos;/g, "'");
 }
 
+/** First `<name>` after the first `<sequence>` (Premiere). */
+function sequenceName(content: string): RegExpExecArray | null {
+  const start = content.search(/<sequence[\s>]/i);
+  if (start < 0) return null;
+  const nameRegex = /<name>([^<]+)<\/name>/gi;
+  nameRegex.lastIndex = start;
+  return nameRegex.exec(content);
+}
+
 /**
  * Parses Final Cut Pro XML (`.fcpxml`) and Premiere Pro XMEML (`.xml`) audio/music clips.
  */
 export function parseFcpxml(
   content: string,
-  options: { fps: number; trackFilter: RegExp | null },
+  options: { fps: number; trackFilter: TrackFilter | null },
 ): { title: string | null; cues: CueItem[]; skipped: number } {
   const cues: CueItem[] = [];
   let skipped = 0;
 
-  const projectMatch = /<project\b[^>]*\bname="([^"]+)"/i.exec(content) ?? /<sequence\b[^>]*>[\s\S]*?<name>([^<]+)<\/name>/i.exec(content);
+  const projectMatch = /<project\b[^<>]*\bname="([^"<]+)"/i.exec(content) ?? sequenceName(content);
   const title = projectMatch ? decodeXmlEntities(projectMatch[1]!.trim()) : null;
 
   // 1) FCPXML <asset-clip ...> and <audio ...>
-  const fcpxmlRegex = /<(asset-clip|audio)\b([^>]*)>/gi;
+  const fcpxmlRegex = /<(asset-clip|audio)\b([^<>]*)>/gi;
   let match: RegExpExecArray | null;
   while ((match = fcpxmlRegex.exec(content)) !== null) {
     const tagType = match[1]!.toLowerCase();
@@ -335,11 +346,13 @@ export function parseFcpxml(
 
   // 2) Premiere Pro XMEML <audio> ... <clipitem> blocks
   if (cues.length === 0 && /<xmeml\b/i.test(content)) {
-    const audioSectionMatch = /<audio\b[^>]*>([\s\S]*?)<\/audio>/i.exec(content);
-    const audioBlock = audioSectionMatch ? audioSectionMatch[1]! : "";
-    const clipItemRegex = /<clipitem\b[^>]*>([\s\S]*?)<\/clipitem>/gi;
-    while ((match = clipItemRegex.exec(audioBlock)) !== null) {
-      const body = match[1]!;
+    let audioBlock = "";
+    for (const audio of xmlElements(content, "audio")) {
+      if (audio.selfClosing) continue;
+      audioBlock = audio.body;
+      break;
+    }
+    for (const { body } of xmlElements(audioBlock, "clipitem")) {
       const nameMatch = /<name>([^<]+)<\/name>/i.exec(body);
       const startMatch = /<start>(-?\d+)<\/start>/i.exec(body);
       const endMatch = /<end>(-?\d+)<\/end>/i.exec(body);
@@ -450,7 +463,7 @@ function findHeader(headers: readonly string[], candidates: readonly string[]): 
  */
 export function parseCueCsv(
   content: string,
-  options: { fps: number; trackFilter: RegExp | null },
+  options: { fps: number; trackFilter: TrackFilter | null },
 ): { cues: CueItem[]; skipped: number } {
   const { headers, rows } = parseDelimitedTable(content);
   const titleCol = findHeader(headers, [

@@ -1,10 +1,15 @@
 import { resolveCredentials, SOCIETY_KEY_PREFIX } from "../client.js";
+import { printable } from "../safety/text.js";
 import { decideMember, listMembers, type SocietyApi } from "./client.js";
+import { forgetMember, trustedMembers, trustMember } from "./trust.js";
 import { folderSender, processFile, type FileOutcome, type FolderOutcome } from "./send.js";
 
 type Flags = Record<string, string | boolean>;
 const text = (flags: Flags, key: string) => (typeof flags[key] === "string" ? (flags[key] as string) : undefined);
 const print = (line: string) => process.stdout.write(`${line}\n`);
+
+/** For a person. Names, files and errors come from elsewhere: they must not be able to rewrite the screen. */
+const say = (line: string) => print(printable(line));
 
 const RESULT = {
   ready: "ready to send",
@@ -16,39 +21,46 @@ const RESULT = {
 
 function printOutcome(outcome: FolderOutcome): void {
   if ("error" in outcome) {
-    print(`${outcome.file}: ERROR ${outcome.error}`);
+    say(`${outcome.file}: ERROR ${outcome.error}`);
     return;
   }
-  print(`${outcome.file}: ${outcome.lines} lines`);
-  print(`  ${outcome.linesKept} lines of other members stay on this computer`);
-  if (outcome.linesWithoutMember > 0) print(`  ${outcome.linesWithoutMember} lines have no member number: to check, never sent`);
-  if (outcome.absent.length > 0) print(`  Confirmed members not in this file: ${outcome.absent.join(", ")}`);
+  say(`${outcome.file}: ${outcome.lines} lines`);
+  say(`  ${outcome.linesKept} lines of other members stay on this computer`);
+  if (outcome.linesWithoutMember > 0) say(`  ${outcome.linesWithoutMember} lines have no member number: to check, never sent`);
+  if (outcome.absent.length > 0) say(`  Confirmed members not in this file: ${outcome.absent.join(", ")}`);
+  if (outcome.unconfirmed.length > 0) {
+    say("  NOT SENT, approved in Palindrom but never on this computer. Check each one, then `palindrom society approve <id>`:");
+    for (const member of outcome.unconfirmed) say(`    ${member.memberNumber} · id ${member.id}`);
+  }
   for (const member of outcome.members) {
-    print(`  ${member.memberNumber}: ${member.lines} lines, ${RESULT[member.result]}${member.error ? ` (${member.error})` : ""}`);
+    say(`  ${member.memberNumber}: ${member.lines} lines, ${RESULT[member.result]}${member.error ? ` (${member.error})` : ""}`);
   }
 }
 
 const hasFailed = (outcome: FolderOutcome) => "error" in outcome || outcome.members.some((member) => member.result === "failed");
 
 /** `palindrom society …`. Throws on a wrong use; returns the exit code. */
-export async function runSociety(action: string | undefined, target: string | undefined, flags: Flags): Promise<number> {
+export async function runSociety(action: string | undefined, target: string | undefined, flags: Flags, others: readonly string[] = []): Promise<number> {
   const asJson = flags.json === true || flags.json === "true";
   const { apiKey, apiUrl } = resolveCredentials({ apiKey: text(flags, "key"), apiUrl: text(flags, "api-url") });
-  if (!apiKey) throw new Error(`Missing API key. Run \`palindrom auth login --key ${SOCIETY_KEY_PREFIX}...\`.`);
+  if (!apiKey) throw new Error(`Missing API key. Run \`palindrom auth login\` with a ${SOCIETY_KEY_PREFIX}... key.`);
   const api: SocietyApi = { apiKey, apiUrl };
 
   if (action === "members") {
     const { society, members } = await listMembers(api);
-    if (asJson) print(JSON.stringify({ society, members }, null, 2));
+    const trusted = trustedMembers();
+    const here = (member: (typeof members)[number]) => member.status === "approved" && trusted(member);
+    if (asJson) print(JSON.stringify({ society, members: members.map((member) => ({ ...member, confirmedHere: here(member) })) }, null, 2));
     else if (members.length === 0) print("No member asked to connect yet.");
     else {
       for (const member of members) {
-        print(`[${member.status}] ${member.memberNumber} · ${member.holderName}`);
-        print(`  asked by ${member.requestedBy ?? "unknown"} (${member.organization}) on ${member.requestedAt.slice(0, 10)}`);
-        print(`  id ${member.id}`);
+        say(`[${member.status}${member.status === "approved" && !here(member) ? ", NOT confirmed on this computer" : ""}] ${member.memberNumber} · ${member.holderName}`);
+        say(`  asked by ${member.requestedBy ?? "unknown"} (${member.organization}) on ${member.requestedAt.slice(0, 10)}`);
+        say(`  id ${member.id}`);
       }
       if (members.some((member) => member.status === "pending")) {
-        print("\nBefore you approve: confirm the request with the member, at the address or phone number YOU have on file.");
+        print("");
+        print("Before you approve: confirm the request with the member, at the address or phone number YOU have on file.");
       }
     }
     return 0;
@@ -56,8 +68,20 @@ export async function runSociety(action: string | undefined, target: string | un
 
   if (action === "approve" || action === "refuse") {
     if (!target) throw new Error("Missing id. Run `palindrom society members` to see the requests.");
-    await decideMember(api, target, action === "approve" ? "approved" : "refused");
-    print(asJson ? JSON.stringify({ ok: true }) : action === "approve" ? "Approved." : "Refused.");
+    const { members } = await listMembers(api);
+    const chosen = [target, ...others].map((id) => {
+      const member = members.find((candidate) => candidate.id === id);
+      if (!member) throw new Error(`Unknown id "${id}". Nothing was changed. Run \`palindrom society members\` to see the requests.`);
+      return member;
+    });
+    for (const member of chosen) {
+      if (action === "refuse") forgetMember(member.id);
+      const decision = action === "approve" ? "approved" : "refused";
+      if (member.status !== decision) await decideMember(api, member.id, decision);
+      if (action === "approve") trustMember(member);
+      if (!asJson) say(`${action === "approve" ? "Approved" : "Refused"}: ${member.memberNumber} · ${member.holderName}`);
+    }
+    if (asJson) print(JSON.stringify({ ok: true }));
     return 0;
   }
 
@@ -68,7 +92,7 @@ export async function runSociety(action: string | undefined, target: string | un
 
     if (action !== "watch") {
       const { members } = await listMembers(api);
-      const outcome: FileOutcome = await processFile(api, target, { memberColumn, send: action === "send", members });
+      const outcome: FileOutcome = await processFile(api, target, { memberColumn, send: action === "send", members, trusted: trustedMembers() });
       if (asJson) print(JSON.stringify(outcome, null, 2));
       else {
         printOutcome(outcome);
@@ -91,7 +115,7 @@ export async function runSociety(action: string | undefined, target: string | un
       report(outcomes);
       return outcomes.some(hasFailed) ? 1 : 0;
     }
-    if (!asJson) print(`Watching ${target} every ${seconds} s. Ctrl+C to stop.`);
+    if (!asJson) say(`Watching ${target} every ${seconds} s. Ctrl+C to stop.`);
     for (;;) {
       try {
         report(await pass());

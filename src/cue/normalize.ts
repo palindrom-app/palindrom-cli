@@ -208,7 +208,8 @@ export function normalizeCueUsageType(raw: string | null | undefined): CueUsageT
  * Never invents composers, ISWCs, or publisher names.
  */
 export function cleanClipTitle(rawClipName: string): string {
-  let s = rawClipName.trim();
+  // No real clip name is longer, and the cleanup below slows down on very long ones.
+  let s = rawClipName.trim().slice(0, 500);
   // Strip audio/video file extensions + Pro Tools region suffixes like `.wav-01`, `.L`, `.R`, `.new.01`
   s = s.replace(/\.(?:wav|aif|aiff|mp3|m4a|flac|mov|mp4|mxf)(?:[-._]\d+)?$/i, "");
   s = s.replace(/(?:[-._](?:new|copy|fade|xfade|st|lr|l|r|\d{2}))+$/i, "");
@@ -217,5 +218,5 @@ export function cleanClipTitle(rawClipName: string): string {
   // Strip trailing technical markers (`_FINAL`, `_v2`, `_48k`, `_24bit`, `_MIX`, `_STEM`, `_MASTER`)
   s = s.replace(/(?:[\s_-]+(?:final|v\d+|rev\d+|48k|44k|24bit|16bit|mix\d*[a-z]?|stem|master|full|inst|instrumental|edit))+$/i, "");
   s = s.replace(/[_]+/g, " ").replace(/\s+/g, " ").trim();
-  return s || rawClipName.trim();
+  return s || rawClipName.trim().slice(0, 500);
 }

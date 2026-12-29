@@ -1,6 +1,7 @@
 import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { listMembers, sendPart, type SendResult, type SocietyApi, type SocietyMember } from "./client.js";
+import { trustedMembers } from "./trust.js";
 import { readTable, splitByMember, type SplitReport } from "./split.js";
 
 const FILE = /\.(csv|tsv|txt|xlsx)$/i;
@@ -8,19 +9,24 @@ const FILE = /\.(csv|tsv|txt|xlsx)$/i;
 const SETTLE_MS = 5_000;
 
 export type MemberOutcome = { memberNumber: string; lines: number; result: SendResult | "ready" | "failed"; error?: string };
-export type FileOutcome = Omit<SplitReport, "parts"> & { members: MemberOutcome[] };
+export type FileOutcome = Omit<SplitReport, "parts"> & {
+  members: MemberOutcome[];
+  /** Approved on the server only: nothing is sent to them. */
+  unconfirmed: Array<{ id: string; memberNumber: string }>;
+};
 
 /** Splits one file, and sends each part when `send` is true. One failure does not stop the others. */
 export async function processFile(
   api: SocietyApi,
   path: string,
-  options: { memberColumn: string; send: boolean; members: readonly SocietyMember[] },
+  options: { memberColumn: string; send: boolean; members: readonly SocietyMember[]; trusted: (member: SocietyMember) => boolean },
 ): Promise<FileOutcome> {
+  const approved = options.members.filter((member) => member.status === "approved");
   const { parts, ...report } = splitByMember(
     path,
     readTable(path),
     options.memberColumn,
-    options.members.filter((member) => member.status === "approved"),
+    approved.filter(options.trusted),
   );
   const members: MemberOutcome[] = [];
   for (const part of parts) {
@@ -35,7 +41,8 @@ export async function processFile(
       members.push({ ...outcome, result: "failed", error: error instanceof Error ? error.message : String(error) });
     }
   }
-  return { ...report, members };
+  const unconfirmed = approved.filter((member) => !options.trusted(member)).map(({ id, memberNumber }) => ({ id, memberNumber }));
+  return { ...report, members, unconfirmed };
 }
 
 export type FolderOutcome = FileOutcome | { file: string; error: string };
@@ -48,7 +55,8 @@ export function folderSender(api: SocietyApi, directory: string, memberColumn: s
   const done = new Map<string, string>();
   return async (): Promise<FolderOutcome[]> => {
     const { members } = await listMembers(api);
-    const approved = members.flatMap((member) => (member.status === "approved" ? [member.id] : [])).sort().join();
+    const trusted = trustedMembers();
+    const approved = members.flatMap((member) => (member.status === "approved" ? [`${member.id}:${trusted(member)}`] : [])).sort().join();
     const outcomes: FolderOutcome[] = [];
     for (const file of readdirSync(directory).sort()) {
       if (file.startsWith(".") || file.startsWith("~$") || !FILE.test(file)) continue;
@@ -58,7 +66,7 @@ export function folderSender(api: SocietyApi, directory: string, memberColumn: s
         if (!stats.isFile() || now() - stats.mtimeMs < SETTLE_MS) continue;
         const state = `${stats.size}:${stats.mtimeMs}:${approved}`;
         if (done.get(file) === state) continue;
-        const outcome = await processFile(api, path, { memberColumn, send: true, members });
+        const outcome = await processFile(api, path, { memberColumn, send: true, members, trusted });
         outcomes.push(outcome);
         // A failed send is tried again at the next pass.
         if (outcome.members.every((member) => member.result !== "failed")) done.set(file, state);
