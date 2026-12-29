@@ -1,0 +1,149 @@
+import { readFileSync } from "node:fs";
+import { basename } from "node:path";
+import { parseXlsxTable } from "../venue/xlsx.js";
+
+/*
+ * Splits a society's distribution file on the society's own machine. Only the lines of the members it confirmed leave it:
+ * everyone else stays in the file, and is only ever counted.
+ */
+
+export type Table = { headers: string[]; rows: string[][] };
+
+/** Same rule as the server: spaces and case never tell two members apart, zeros can. */
+export function normalizeMemberNumber(value: string): string {
+  return value.replace(/\s+/g, "").toUpperCase();
+}
+
+/** Older tools still export in the Windows encoding. */
+function decodeText(buffer: Buffer): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
+  } catch {
+    return new TextDecoder("windows-1252").decode(buffer);
+  }
+}
+
+function parseRecords(text: string, delimiter: string): string[][] {
+  const records: string[][] = [];
+  let fields: string[] = [];
+  let current = "";
+  let quoted = false;
+  const endRecord = () => {
+    fields.push(current);
+    if (fields.some((cell) => cell.trim() !== "")) records.push(fields);
+    fields = [];
+    current = "";
+  };
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+    if (quoted) {
+      if (ch !== '"') current += ch;
+      else if (text[i + 1] === '"') {
+        current += '"';
+        i += 1;
+      } else quoted = false;
+    } else if (ch === '"' && current === "") quoted = true;
+    else if (ch === delimiter) {
+      fields.push(current);
+      current = "";
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && text[i + 1] === "\n") i += 1;
+      endRecord();
+    } else current += ch;
+  }
+  // A quote never closed would swallow the next members into one cell.
+  if (quoted) throw new Error("A quoted cell never ends: the file is damaged or incomplete.");
+  if (current !== "" || fields.length > 0) endRecord();
+  return records;
+}
+
+export function parseDelimited(content: string): Table {
+  const text = content.replace(/^\uFEFF/, "");
+  if (text.trim() === "") return { headers: [], rows: [] };
+  const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "")!;
+  // Counted outside quotes only: a column can be named "Titre, version".
+  const unquoted = firstLine.replace(/"(?:[^"]|"")*"/g, "");
+  const count = (delimiter: string) => unquoted.split(delimiter).length;
+  const delimiter = [";", "\t", ","].reduce((best, candidate) => (count(candidate) > count(best) ? candidate : best));
+  const [header = [], ...rows] = parseRecords(text, delimiter);
+  const headers = header.map((cell) => cell.trim());
+  // A line with more cells than columns is shifted: its member number cannot be trusted.
+  const shifted = rows.findIndex((row) => row.slice(headers.length).some((cell) => cell.trim() !== ""));
+  if (shifted >= 0) throw new Error(`Data line ${shifted + 1} has more cells than the header.`);
+  return { headers, rows: rows.map((row) => headers.map((_, index) => (row[index] ?? "").trim())) };
+}
+
+export function readTable(path: string): Table {
+  const buffer = readFileSync(path);
+  if (/\.xlsx$/i.test(path)) {
+    const { headers, rows } = parseXlsxTable(buffer);
+    return { headers, rows: rows.map((row) => headers.map((header) => row[header] ?? "")) };
+  }
+  const table = parseDelimited(decodeText(buffer));
+  if (table.headers.length === 0) throw new Error("Empty file.");
+  return table;
+}
+
+function toCsv({ headers, rows }: Table): string {
+  const cell = (value: string) => (/[",;\t\r\n]/.test(value) || value !== value.trim() ? `"${value.replaceAll('"', '""')}"` : value);
+  return `${[headers, ...rows].map((row) => row.map(cell).join(",")).join("\n")}\n`;
+}
+
+export type SplitMember = { id: string; memberNumber: string };
+export type MemberPart = SplitMember & { lines: number; content: string };
+export type SplitReport = {
+  file: string;
+  /** Data lines in the whole file. */
+  lines: number;
+  /** Lines without a member number: they are never sent. */
+  linesWithoutMember: number;
+  /** Lines of members who did not ask, or whom the society did not confirm: they stay here. */
+  linesKept: number;
+  /** Confirmed members with no line in this file. */
+  absent: string[];
+  parts: MemberPart[];
+};
+
+/** `memberColumn` is named by the society, never guessed: a wrong column would send someone else's lines. */
+export function splitByMember(file: string, table: Table, memberColumn: string, members: readonly SplitMember[]): SplitReport {
+  const wanted = memberColumn.trim().toLowerCase();
+  const matches = table.headers.flatMap((header, index) => (header.trim().toLowerCase() === wanted ? [index] : []));
+  if (matches.length !== 1) {
+    const problem = matches.length === 0 ? "No column is" : "Several columns are";
+    throw new Error(`${problem} named "${memberColumn}". Columns: ${table.headers.join(", ")}`);
+  }
+  const byMember = new Map<string, string[][]>();
+  let linesWithoutMember = 0;
+  for (const row of table.rows) {
+    const number = normalizeMemberNumber(row[matches[0]!]!);
+    if (number === "") {
+      linesWithoutMember += 1;
+      continue;
+    }
+    const rows = byMember.get(number);
+    if (rows) rows.push(row);
+    else byMember.set(number, [row]);
+  }
+  const parts: MemberPart[] = [];
+  const absent = new Set<string>();
+  const sent = new Set<string>();
+  for (const { id, memberNumber } of members) {
+    const number = normalizeMemberNumber(memberNumber);
+    const rows = byMember.get(number);
+    if (!rows) {
+      absent.add(number);
+      continue;
+    }
+    sent.add(number);
+    parts.push({ id, memberNumber: number, lines: rows.length, content: toCsv({ headers: table.headers, rows }) });
+  }
+  const linesSent = [...sent].reduce((total, number) => total + byMember.get(number)!.length, 0);
+  return {
+    file: basename(file),
+    lines: table.rows.length,
+    linesWithoutMember,
+    linesKept: table.rows.length - linesWithoutMember - linesSent,
+    absent: [...absent],
+    parts,
+  };
+}

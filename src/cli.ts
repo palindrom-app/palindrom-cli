@@ -5,6 +5,7 @@ import {
   DEFAULT_API_URL,
   detectProfileFromApiKey,
   resolveCredentials,
+  SOCIETY_KEY_PREFIX,
   submitCueSheet,
   submitVenueConcerts,
   writeLocalConfig,
@@ -19,6 +20,7 @@ import {
   type PalindromProfile,
   venueConcertsDocumentSchema,
 } from "./types.js";
+import { runSociety } from "./society/command.js";
 import { VERSION } from "./version.js";
 import { parseBoxOfficeReportFile } from "./venue/report.js";
 import { scanVenueFolderOnce, startVenueFolderWatch, type WatchFileOutcome } from "./venue/watch.js";
@@ -72,7 +74,7 @@ function boolFlag(flags: Record<string, string | boolean>, key: string): boolean
 }
 
 function printHelp(): void {
-  process.stdout.write(`palindrom v${VERSION} — Local-first CLI & MCP for AV cue sheets and venue box-office reports
+  process.stdout.write(`palindrom v${VERSION} — Local-first CLI & MCP for AV cue sheets, venue box-office reports and society statements
 
 Usage:
   palindrom cue extract <file> [--format auto|protools|edl|fcpxml|csv] [--fps 24] [--track <regex>]
@@ -88,13 +90,19 @@ Usage:
   palindrom venue watch <dir> [--submit] [--once] [--taxes-included] [--association-member]
                               [--api-url <url>] [--json]
 
+  palindrom society members [--json]
+  palindrom society approve <id> | refuse <id>
+  palindrom society check <file.csv|xlsx> --member-column <name> [--json]
+  palindrom society send <file.csv|xlsx> --member-column <name> [--json]
+  palindrom society watch <dir> --member-column <name> [--once] [--interval <seconds>] [--json]
+
   palindrom mcp [--profile producer|venue]
-  palindrom auth login --key <palindrom_producer_...|palindrom_venue_...> [--api-url <url>]
+  palindrom auth login --key <palindrom_producer_...|palindrom_venue_...|palindrom_society_...> [--api-url <url>]
   palindrom auth status [--json]
   palindrom auth logout
 
 Environment:
-  PALINDROM_API_KEY   Scoped key (palindrom_producer_... or palindrom_venue_...)
+  PALINDROM_API_KEY   Scoped key (palindrom_producer_..., palindrom_venue_... or palindrom_society_...)
   PALINDROM_API_URL   Palindrom server URL (default: ${DEFAULT_API_URL})
 `);
 }
@@ -110,6 +118,11 @@ function fail(message: string, asJson: boolean, code = 1): never {
     process.stderr.write(`Error: ${message}\n`);
   }
   process.exit(code);
+}
+
+/** Societies have no MCP profile: an assistant never gets to read a whole distribution. */
+function keyOwner(apiKey: string | null): PalindromProfile | "society" | null {
+  return apiKey?.startsWith(SOCIETY_KEY_PREFIX) ? "society" : detectProfileFromApiKey(apiKey);
 }
 
 export async function runCli(argv: readonly string[]): Promise<void> {
@@ -143,9 +156,9 @@ export async function runCli(argv: readonly string[]): Promise<void> {
   if (domain === "auth") {
     if (action === "login") {
       const apiKey = strFlag(flags, "key");
-      if (!apiKey) fail("Missing --key <palindrom_producer_...|palindrom_venue_...>.", asJson);
-      const detected = detectProfileFromApiKey(apiKey);
-      if (!detected) fail("Key must start with palindrom_producer_ or palindrom_venue_.", asJson);
+      if (!apiKey) fail("Missing --key <palindrom_producer_...|palindrom_venue_...|palindrom_society_...>.", asJson);
+      const detected = keyOwner(apiKey);
+      if (!detected) fail("Key must start with palindrom_producer_, palindrom_venue_ or palindrom_society_.", asJson);
       const apiUrl = strFlag(flags, "api-url") ?? DEFAULT_API_URL;
       const savedAt = writeLocalConfig({ apiKey, apiUrl });
       if (asJson) {
@@ -166,7 +179,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
     if (action === "status" || !action) {
       const creds = resolveCredentials();
-      const profile = detectProfileFromApiKey(creds.apiKey);
+      const profile = keyOwner(creds.apiKey);
       const status = {
         authenticated: Boolean(creds.apiKey),
         profile,
@@ -185,6 +198,15 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       return;
     }
     fail(`Unknown auth subcommand "${action}".`, asJson);
+  }
+
+  if (domain === "society") {
+    try {
+      process.exitCode = await runSociety(action, target, flags);
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error), asJson);
+    }
+    return;
   }
 
   if (domain === "cue") {

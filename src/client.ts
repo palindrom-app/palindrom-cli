@@ -6,6 +6,7 @@ import type { CueSheetDocument, PalindromProfile, VenueConcertItem } from "./typ
 export const DEFAULT_API_URL = "https://app.palindrom.ca";
 export const PRODUCER_KEY_PREFIX = "palindrom_producer_";
 export const VENUE_KEY_PREFIX = "palindrom_venue_";
+export const SOCIETY_KEY_PREFIX = "palindrom_society_";
 
 export type LocalConfig = {
   apiKey?: string;

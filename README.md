@@ -57,6 +57,35 @@ palindrom venue watch ./exports-billetterie --submit
 palindrom venue watch ./exports-billetterie --submit --once
 ```
 
+## Collective societies (`palindrom society`)
+
+Sends members their statements in Palindrom, from the file you already export at each distribution (CSV, TSV or `.xlsx`).
+**The full file never leaves your computer**: it is split locally, and only the lines of members who agreed *and* whom you confirmed are sent.
+Nothing connects to your database.
+
+```bash
+# 1. Once: save the key that Palindrom gave you
+palindrom auth login --key palindrom_society_...
+
+# 2. Confirm who asked (check with the member, using the contact details you have on file)
+palindrom society members
+palindrom society approve <id>      # or: refuse <id>
+
+# 3. At each distribution: see what would be sent, then send
+palindrom society check distribution.csv --member-column "No membre"
+palindrom society send distribution.csv --member-column "No membre"
+
+# Or let a folder do it: drop the file, the rest is automatic
+palindrom society watch ./distributions --member-column "No membre"
+# One pass, for cron or Windows Task Scheduler:
+palindrom society watch ./distributions --member-column "No membre" --once
+```
+
+- The member column is always named by you, never guessed. Leading zeros count: `0042` and `42` are two members.
+- Sending the same file again is safe: Palindrom ignores what it already received.
+- The other columns of a member's lines are sent as they are. Leave out of the export any column the member should not see.
+- One member's lines must fit in 4 MB per file.
+
 ## Local MCP Server (Claude Desktop / AI Agents)
 
 Tools are strictly isolated by profile — a venue assistant never sees AV editing tools, and a post-production assistant never sees venue tools.
