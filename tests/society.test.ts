@@ -1,13 +1,19 @@
 import { mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { listMembers, sendPart, type SocietyMember } from "../src/society/client.js";
 import { folderSender, processFile } from "../src/society/send.js";
+import { trustMember } from "../src/society/trust.js";
 import { parseDelimited, readTable, splitByMember } from "../src/society/split.js";
 
 const dir = mkdtempSync(join(tmpdir(), "palindrom-society-"));
-afterAll(() => rmSync(dir, { recursive: true, force: true }));
+// Never the real list of this computer.
+beforeAll(() => void vi.stubEnv("XDG_CONFIG_HOME", join(dir, "config")));
+afterAll(() => {
+  vi.unstubAllEnvs();
+  rmSync(dir, { recursive: true, force: true });
+});
 
 const FILE = `No membre;Nom;Titre;Montant
 0042;Alice Exemple;"Neige; ""douce""";12,50
@@ -79,7 +85,7 @@ describe("sending", () => {
   it("sends nothing on a check, and only confirmed members on a send", async () => {
     const members = [member("a", "0042"), member("c", "0077", "pending"), member("b", "42", "refused")];
     const { api, sent } = server(members);
-    const options = { memberColumn: "No membre", members };
+    const options = { memberColumn: "No membre", members, trusted: () => true };
     expect((await processFile(api, path, { ...options, send: false })).members).toEqual([{ memberNumber: "0042", lines: 2, result: "ready" }]);
     expect(sent).toEqual([]);
     await processFile(api, path, { ...options, send: true });
@@ -93,14 +99,19 @@ describe("sending", () => {
     const { api, sent } = server(members, () =>
       down ? Response.json({ error: "unexpected" }, { status: 500 }) : Response.json({ result: "added" }, { status: 201 }),
     );
+    trustMember(members[0]!);
     const pass = folderSender(api, dir, "No membre");
     expect(await pass()).toMatchObject([{ members: [{ result: "failed", error: "unexpected" }] }]);
     down = false;
     expect(await pass()).toMatchObject([{ members: [{ result: "added" }] }]);
     expect(await pass()).toEqual([]);
+    // Approved on the server only (stolen key): nothing leaves. Then confirmed on this computer.
     members.push(member("c", "0077"));
+    expect(await pass()).toMatchObject([{ unconfirmed: [{ id: "c", memberNumber: "0077" }] }]);
+    expect(sent.map((part) => part.connectionId)).toEqual(["a", "a"]);
+    trustMember(members[1]!);
     await pass();
-    expect(sent.map((part) => part.connectionId)).toEqual(["a", "a", "c"]);
+    expect(sent.map((part) => part.connectionId)).toEqual(["a", "a", "a", "c"]);
     // Still being written: left for later.
     expect(await folderSender(api, dir, "No membre", () => old.getTime() + 1_000)()).toEqual([]);
   });

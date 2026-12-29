@@ -8,7 +8,7 @@ description: Prepare, validate, export, and seal SOCAN/CISAC audiovisual cue she
 ## Golden Rules
 1. **Deterministic facts only**: ALWAYS run `palindrom cue extract` (or MCP `palindrom_cue_extract`) to read timecodes and durations. NEVER calculate SMPTE durations or invent timecodes yourself.
 2. **Zero hallucinated rights metadata**: NEVER guess an ISWC, composer, publisher, or split share. If missing from the NLE export or production notes provided by the user, keep it `null` and report it clearly to the editor or music supervisor.
-3. **Human approval before submission**: NEVER call `palindrom cue submit` (or MCP `palindrom_cue_submit`) until the user has reviewed the cue list and explicitly confirmed submission/sealing.
+3. **Human approval before submission**: NEVER call `palindrom cue submit` (or MCP `palindrom_cue_submit`) until the user has reviewed the cue list and explicitly confirmed submission/sealing. The MCP tool asks the user itself; if it answers that this client cannot ask, tell the user to run `palindrom cue submit` themselves.
 4. **Local-first / NDA-safe**: Never read or upload video/audio media files. Only parse text/XML/CSV timeline exports.
 
 ## Standard Procedure

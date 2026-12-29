@@ -11,7 +11,7 @@ Local-first CLI & role-scoped MCP server for **Palindrom** (*La musique jouée, 
 Requires Node 22+.
 
 ```bash
-npx @palindrom-app/cli --help
+npx @palindrom-app/cli@0.2.0 --help
 # or build locally
 pnpm install && pnpm run build
 ```
@@ -35,7 +35,7 @@ palindrom cue validate cue-sheet.json
 palindrom cue export cue-sheet.json --lang fr --out cue-sheet-socan.csv
 
 # 4. Optional: submit & seal on Palindrom (requires palindrom_producer_... key)
-export PALINDROM_API_KEY="palindrom_producer_..."
+palindrom auth login   # asks for the key without showing it
 palindrom cue submit cue-sheet.json
 ```
 
@@ -48,7 +48,7 @@ Parses Tuxedo, Le Point de Vente, Ticketpro, Eventbrite, and Zeffy **CSV, TSV, a
 palindrom venue parse rapport-billetterie.xlsx --out concerts.json
 
 # 2. Optional: push aggregates to Palindrom (requires palindrom_venue_... key)
-export PALINDROM_API_KEY="palindrom_venue_..."
+palindrom auth login
 palindrom venue submit concerts.json
 
 # 3. Folder-watch mode for ticketing systems without an API (drop file -> auto-sync)
@@ -68,7 +68,7 @@ Nothing connects to your database.
 
 ```bash
 # 1. Once: save the key that Palindrom gave you
-palindrom auth login --key palindrom_society_...
+palindrom auth login
 
 # 2. Confirm who asked (check with the member, using the contact details you have on file)
 palindrom society members
@@ -84,6 +84,7 @@ palindrom society watch ./distributions --member-column "No membre"
 palindrom society watch ./distributions --member-column "No membre" --once
 ```
 
+- A member approved in Palindrom but never with `approve` on this computer is not sent anything, and is reported: a stolen key is not enough to receive someone's lines. Run `approve` with the same user account as `send` and `watch`.
 - The member column is always named by you, never guessed. Leading zeros count: `0042` and `42` are two members.
 - Sending the same file again is safe: Palindrom ignores what it already received.
 - The other columns of a member's lines are sent as they are. Leave out of the export any column the member should not see.
@@ -99,7 +100,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-cue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli", "mcp", "--profile", "producer"],
+      "args": ["-y", "@palindrom-app/cli@0.2.0", "mcp", "--profile", "producer"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_producer_..."
       }
@@ -114,7 +115,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-venue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli", "mcp", "--profile", "venue"],
+      "args": ["-y", "@palindrom-app/cli@0.2.0", "mcp", "--profile", "venue"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_venue_..."
       }
@@ -122,6 +123,10 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   }
 }
 ```
+
+The version is written on purpose (`@0.2.0`): your key is never given to a release you did not choose. Change it to update.
+
+The assistant cannot submit on its own: your client shows you what would be sent, and you approve. If your client cannot ask, nothing is sent and you run `palindrom cue submit` or `palindrom venue submit` yourself. To skip the question, set `PALINDROM_MCP_SUBMIT` to `allow` in `env`.
 
 The assistant can only write new `.csv` files, inside your home folder. To allow another folder (an external drive, for example), set `PALINDROM_OUTPUT_DIR` in `env`. It never replaces an existing file.
 
