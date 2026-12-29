@@ -1,9 +1,10 @@
-import { readFileSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { createInterface } from "node:readline";
 import { detectProfileFromApiKey, resolveCredentials, submitCueSheet, submitVenueConcerts } from "../client.js";
 import { extractCueSheet, type SupportedCueFormat } from "../cue/parsers.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "../cue/validate.js";
+import { readInputFile, writeAssistantCsv } from "../safety/files.js";
+import { createTrackFilter } from "../safety/filter.js";
 import { cueSheetDocumentSchema, type PalindromProfile, venueConcertsDocumentSchema } from "../types.js";
 import { parseBoxOfficeReportFile } from "../venue/report.js";
 import { VERSION } from "../version.js";
@@ -65,7 +66,7 @@ const PRODUCER_TOOLS: readonly McpToolDef[] = [
       properties: {
         document: { type: "object", description: "Validated CueSheetDocument JSON object." },
         lang: { type: "string", enum: ["fr", "en"] },
-        outputPath: { type: "string", description: "Optional file path where the CSV should be written." },
+        outputPath: { type: "string", description: "Optional path of a NEW .csv file, inside the home folder (or PALINDROM_OUTPUT_DIR). Never replaces an existing file." },
       },
       required: ["document"],
     },
@@ -154,11 +155,8 @@ export async function callMcpTool(
   if (name === "palindrom_cue_extract") {
     const filePath = typeof args.filePath === "string" ? args.filePath : "";
     if (!filePath) return { isError: true, data: { error: "filePath is required." } };
-    const content = readFileSync(filePath, "utf8");
-    let trackFilter: RegExp | null = null;
-    if (typeof args.trackRegex === "string" && args.trackRegex.trim()) {
-      trackFilter = new RegExp(args.trackRegex, "i");
-    }
+    const content = readInputFile(filePath).toString("utf8");
+    const trackFilter = typeof args.trackRegex === "string" && args.trackRegex.trim() ? createTrackFilter(args.trackRegex) : null;
     const result = extractCueSheet(content, {
       format: (args.format as SupportedCueFormat | undefined) ?? "auto",
       filename: basename(filePath),
@@ -192,8 +190,8 @@ export async function callMcpTool(
     const lang = args.lang === "en" ? "en" : "fr";
     const csv = buildSocanCueSheetCsv(parsed.data, lang);
     if (typeof args.outputPath === "string" && args.outputPath.trim()) {
-      writeFileSync(args.outputPath, csv, "utf8");
-      return { data: { writtenTo: args.outputPath, cueCount: parsed.data.cues.length, warnings: validation.warnings } };
+      const writtenTo = writeAssistantCsv(args.outputPath, csv);
+      return { data: { writtenTo, cueCount: parsed.data.cues.length, warnings: validation.warnings } };
     }
     return { data: { csv, cueCount: parsed.data.cues.length, warnings: validation.warnings } };
   }

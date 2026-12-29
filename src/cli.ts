@@ -15,6 +15,10 @@ import { formatCueDuration } from "./cue/normalize.js";
 import { extractCueSheet, type SupportedCueFormat } from "./cue/parsers.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "./cue/validate.js";
 import { startMcpStdioServer } from "./mcp/server.js";
+import { readInputFile } from "./safety/files.js";
+import { createTrackFilter } from "./safety/filter.js";
+import { assertSecureUrl } from "./safety/request.js";
+import { printable } from "./safety/text.js";
 import {
   cueSheetDocumentSchema,
   PALINDROM_PROFILES,
@@ -116,7 +120,7 @@ function fail(message: string, asJson: boolean, code = 1): never {
   if (asJson) {
     process.stdout.write(`${JSON.stringify({ ok: false, error: message })}\n`);
   } else {
-    process.stderr.write(`Error: ${message}\n`);
+    process.stderr.write(`Error: ${printable(message)}\n`);
   }
   process.exit(code);
 }
@@ -161,6 +165,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       const detected = keyOwner(apiKey);
       if (!detected) fail("Key must start with palindrom_producer_, palindrom_venue_ or palindrom_society_.", asJson);
       const apiUrl = strFlag(flags, "api-url") ?? DEFAULT_API_URL;
+      assertSecureUrl(apiUrl);
       const savedAt = writeLocalConfig({ apiKey, apiUrl });
       if (asJson) {
         printJson({ ok: true, profile: detected, apiUrl, configPath: savedAt });
@@ -213,7 +218,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
   if (domain === "cue") {
     if (action === "extract") {
       if (!target) fail("Missing input file path (Pro Tools .txt, .edl, .fcpxml, or .csv).", asJson);
-      const content = readFileSync(target, "utf8");
+      const content = readInputFile(target).toString("utf8");
       const fpsRaw = strFlag(flags, "fps");
       const fps = fpsRaw ? Number(fpsRaw) : 24;
       if (!Number.isFinite(fps) || fps <= 0) fail("Invalid --fps value.", asJson);
@@ -222,7 +227,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         format: (strFlag(flags, "format") as SupportedCueFormat | undefined) ?? "auto",
         filename: basename(target),
         fps,
-        trackFilter: trackPattern ? new RegExp(trackPattern, "i") : null,
+        trackFilter: trackPattern ? createTrackFilter(trackPattern) : null,
         productionTitle: strFlag(flags, "title"),
         episodeTitle: strFlag(flags, "episode") ?? null,
         broadcaster: strFlag(flags, "broadcaster") ?? null,
@@ -309,7 +314,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         printJson(res.data);
       } else {
         process.stdout.write(
-          `Sealed cue sheet ${res.data.sheetId} (${res.data.fingerprintCode}) · ${res.data.cueCount} cues\nProof: ${res.data.proofUrl}\n`,
+          `${printable(`Sealed cue sheet ${res.data.sheetId} (${res.data.fingerprintCode}) · ${res.data.cueCount} cues`)}\nProof: ${printable(String(res.data.proofUrl))}\n`,
         );
       }
       return;
@@ -380,23 +385,23 @@ export async function runCli(argv: readonly string[]): Promise<void> {
           return;
         }
         if (outcome.status === "error") {
-          process.stderr.write(`[error] ${outcome.file}: ${outcome.error}\n`);
+          process.stderr.write(`[error] ${printable(outcome.file)}: ${printable(outcome.error)}\n`);
           return;
         }
         if (outcome.status === "submitted") {
           process.stdout.write(
-            `[submitted] ${outcome.file}: ${outcome.submission?.added ?? 0} added, ${outcome.submission?.skippedExisting ?? 0} existing\n`,
+            `[submitted] ${printable(outcome.file)}: ${outcome.submission?.added ?? 0} added, ${outcome.submission?.skippedExisting ?? 0} existing\n`,
           );
         } else if (outcome.status === "needs_tax_confirmation") {
           process.stdout.write(
-            `[skipped] ${outcome.file}: column "${outcome.report.amountColumn}" has unknown tax inclusion. Re-run with --taxes-included if GST/QST are included.\n`,
+            `[skipped] ${printable(outcome.file)}: column "${printable(outcome.report.amountColumn)}" has unknown tax inclusion. Re-run with --taxes-included if GST/QST are included.\n`,
           );
         } else if (outcome.status === "parsed") {
           process.stdout.write(
-            `[parsed] ${outcome.file}: ${outcome.report.concerts.length} past concerts (est. $${outcome.report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD)\n`,
+            `[parsed] ${printable(outcome.file)}: ${outcome.report.concerts.length} past concerts (est. $${outcome.report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD)\n`,
           );
         } else {
-          process.stdout.write(`[skipped] ${outcome.file}: no past concerts (${outcome.report.upcoming} upcoming)\n`);
+          process.stdout.write(`[skipped] ${printable(outcome.file)}: no past concerts (${outcome.report.upcoming} upcoming)\n`);
         }
       };
 
@@ -447,7 +452,7 @@ const entryFile = process.argv[1];
 if (entryFile && realpathSync(entryFile) === realpathSync(fileURLToPath(import.meta.url))) {
   void runCli(process.argv.slice(2)).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
-    process.stderr.write(`Error: ${message}\n`);
+    process.stderr.write(`Error: ${printable(message)}\n`);
     process.exit(1);
   });
 }

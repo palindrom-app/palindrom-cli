@@ -57,6 +57,9 @@ palindrom venue watch ./exports-billetterie --submit
 palindrom venue watch ./exports-billetterie --submit --once
 ```
 
+A file whose lines do not match its header (missing quote, extra comma) is refused as a whole: a buyer's name could otherwise land in the artist column.
+In watch mode, a file that could not be sent (network down, server error) is tried again every minute.
+
 ## Collective societies (`palindrom society`)
 
 Sends members their statements in Palindrom, from the file you already export at each distribution (CSV, TSV or `.xlsx`).
@@ -119,5 +122,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   }
 }
 ```
+
+The assistant can only write new `.csv` files, inside your home folder. To allow another folder (an external drive, for example), set `PALINDROM_OUTPUT_DIR` in `env`. It never replaces an existing file.
 
 Agent skill files are included in `skills/palindrom-cue/SKILL.md` and `skills/palindrom-venue/SKILL.md`.

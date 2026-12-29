@@ -1,5 +1,5 @@
-import { readFileSync } from "node:fs";
 import { basename } from "node:path";
+import { readInputFile } from "../safety/files.js";
 import { parseXlsxTable } from "../venue/xlsx.js";
 
 /*
@@ -28,11 +28,13 @@ function parseRecords(text: string, delimiter: string): string[][] {
   let fields: string[] = [];
   let current = "";
   let quoted = false;
+  let closed = false;
   const endRecord = () => {
     fields.push(current);
     if (fields.some((cell) => cell.trim() !== "")) records.push(fields);
     fields = [];
     current = "";
+    closed = false;
   };
   for (let i = 0; i < text.length; i += 1) {
     const ch = text[i]!;
@@ -41,11 +43,20 @@ function parseRecords(text: string, delimiter: string): string[][] {
       else if (text[i + 1] === '"') {
         current += '"';
         i += 1;
-      } else quoted = false;
-    } else if (ch === '"' && current === "") quoted = true;
-    else if (ch === delimiter) {
+      } else {
+        quoted = false;
+        closed = true;
+      }
+    } else if (closed && ch !== delimiter && ch !== "\n" && ch !== "\r") {
+      // The quote closed here was opened on another line: everything between the two is mixed up.
+      if (ch.trim() !== "") throw new Error(`Record ${records.length + 1} has text after a closing quote: the file is damaged.`);
+    } else if (ch === '"' && current.trim() === "") {
+      quoted = true;
+      current = "";
+    } else if (ch === delimiter) {
       fields.push(current);
       current = "";
+      closed = false;
     } else if (ch === "\n" || ch === "\r") {
       if (ch === "\r" && text[i + 1] === "\n") i += 1;
       endRecord();
@@ -62,7 +73,7 @@ export function parseDelimited(content: string): Table {
   if (text.trim() === "") return { headers: [], rows: [] };
   const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "")!;
   // Counted outside quotes only: a column can be named "Titre, version".
-  const unquoted = firstLine.replace(/"(?:[^"]|"")*"/g, "");
+  const unquoted = firstLine.split('"').filter((_, index) => index % 2 === 0).join("");
   const count = (delimiter: string) => unquoted.split(delimiter).length;
   const delimiter = [";", "\t", ","].reduce((best, candidate) => (count(candidate) > count(best) ? candidate : best));
   const [header = [], ...rows] = parseRecords(text, delimiter);
@@ -70,11 +81,16 @@ export function parseDelimited(content: string): Table {
   // A line with more cells than columns is shifted: its member number cannot be trusted.
   const shifted = rows.findIndex((row) => row.slice(headers.length).some((cell) => cell.trim() !== ""));
   if (shifted >= 0) throw new Error(`Data line ${shifted + 1} has more cells than the header.`);
+  // Same shift, hidden by an empty last cell. A separator at the end of EVERY line is only a habit of some tools.
+  const wider = rows.findIndex((row) => row.length > headers.length);
+  if (wider >= 0 && (rows.length === 1 || rows.some((row) => row.length !== rows[wider]!.length))) {
+    throw new Error(`Data line ${wider + 1} has more cells than the header.`);
+  }
   return { headers, rows: rows.map((row) => headers.map((_, index) => (row[index] ?? "").trim())) };
 }
 
 export function readTable(path: string): Table {
-  const buffer = readFileSync(path);
+  const buffer = readInputFile(path);
   if (/\.xlsx$/i.test(path)) {
     const { headers, rows } = parseXlsxTable(buffer);
     return { headers, rows: rows.map((row) => headers.map((header) => row[header] ?? "")) };

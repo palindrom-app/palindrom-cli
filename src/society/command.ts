@@ -1,10 +1,14 @@
 import { resolveCredentials, SOCIETY_KEY_PREFIX } from "../client.js";
+import { printable } from "../safety/text.js";
 import { decideMember, listMembers, type SocietyApi } from "./client.js";
 import { folderSender, processFile, type FileOutcome, type FolderOutcome } from "./send.js";
 
 type Flags = Record<string, string | boolean>;
 const text = (flags: Flags, key: string) => (typeof flags[key] === "string" ? (flags[key] as string) : undefined);
 const print = (line: string) => process.stdout.write(`${line}\n`);
+
+/** For a person. Names, files and errors come from elsewhere: they must not be able to rewrite the screen. */
+const say = (line: string) => print(printable(line));
 
 const RESULT = {
   ready: "ready to send",
@@ -16,15 +20,15 @@ const RESULT = {
 
 function printOutcome(outcome: FolderOutcome): void {
   if ("error" in outcome) {
-    print(`${outcome.file}: ERROR ${outcome.error}`);
+    say(`${outcome.file}: ERROR ${outcome.error}`);
     return;
   }
-  print(`${outcome.file}: ${outcome.lines} lines`);
-  print(`  ${outcome.linesKept} lines of other members stay on this computer`);
-  if (outcome.linesWithoutMember > 0) print(`  ${outcome.linesWithoutMember} lines have no member number: to check, never sent`);
-  if (outcome.absent.length > 0) print(`  Confirmed members not in this file: ${outcome.absent.join(", ")}`);
+  say(`${outcome.file}: ${outcome.lines} lines`);
+  say(`  ${outcome.linesKept} lines of other members stay on this computer`);
+  if (outcome.linesWithoutMember > 0) say(`  ${outcome.linesWithoutMember} lines have no member number: to check, never sent`);
+  if (outcome.absent.length > 0) say(`  Confirmed members not in this file: ${outcome.absent.join(", ")}`);
   for (const member of outcome.members) {
-    print(`  ${member.memberNumber}: ${member.lines} lines, ${RESULT[member.result]}${member.error ? ` (${member.error})` : ""}`);
+    say(`  ${member.memberNumber}: ${member.lines} lines, ${RESULT[member.result]}${member.error ? ` (${member.error})` : ""}`);
   }
 }
 
@@ -43,12 +47,13 @@ export async function runSociety(action: string | undefined, target: string | un
     else if (members.length === 0) print("No member asked to connect yet.");
     else {
       for (const member of members) {
-        print(`[${member.status}] ${member.memberNumber} · ${member.holderName}`);
-        print(`  asked by ${member.requestedBy ?? "unknown"} (${member.organization}) on ${member.requestedAt.slice(0, 10)}`);
-        print(`  id ${member.id}`);
+        say(`[${member.status}] ${member.memberNumber} · ${member.holderName}`);
+        say(`  asked by ${member.requestedBy ?? "unknown"} (${member.organization}) on ${member.requestedAt.slice(0, 10)}`);
+        say(`  id ${member.id}`);
       }
       if (members.some((member) => member.status === "pending")) {
-        print("\nBefore you approve: confirm the request with the member, at the address or phone number YOU have on file.");
+        print("");
+        print("Before you approve: confirm the request with the member, at the address or phone number YOU have on file.");
       }
     }
     return 0;
@@ -91,7 +96,7 @@ export async function runSociety(action: string | undefined, target: string | un
       report(outcomes);
       return outcomes.some(hasFailed) ? 1 : 0;
     }
-    if (!asJson) print(`Watching ${target} every ${seconds} s. Ctrl+C to stop.`);
+    if (!asJson) say(`Watching ${target} every ${seconds} s. Ctrl+C to stop.`);
     for (;;) {
       try {
         report(await pass());
