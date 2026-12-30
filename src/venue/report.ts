@@ -63,6 +63,9 @@ const SHOW_NAMES = [
   "concert",
   "titre",
   "title",
+  "match",
+  "game",
+  "competition",
 ];
 
 const TIME_NAMES = [

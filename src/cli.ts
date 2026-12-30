@@ -29,7 +29,9 @@ import {
 } from "./types.js";
 import { runSociety } from "./society/command.js";
 import { VERSION } from "./version.js";
+import { askInTerminal, BAR_FLAGS, formatBarReport, quoteBar, readBarFlags } from "./venue/bar.js";
 import { parseBoxOfficeReportFile } from "./venue/report.js";
+import { toSportsReport } from "./venue/sports.js";
 import { scanVenueFolderOnce, startVenueFolderWatch, type WatchFileOutcome } from "./venue/watch.js";
 
 type ParsedArgs = {
@@ -114,7 +116,10 @@ Usage:
   palindrom cue submit <file.json> [--api-url <url>] [--json]
 
   palindrom venue parse <report.csv|xlsx> [--taxes-included] [--association-member] [--today YYYY-MM-DD]
-                                          [--out <file.json>] [--json]
+                                          [--event concert|sports] [--out <file.json>] [--json]
+  palindrom venue bar [--lang fr|en]            (bars and clubs: asks a few questions, sends nothing)
+                      [--open-days 1-7] [--months 1-12] [--dance-capacity <people>] [--karaoke-days 0-7]
+                      [--performer-fees <$ per year>] [--area <m²>] [--out <file.json>] [--json]
   palindrom venue submit <concerts.json> [--api-url <url>] [--json]
   palindrom venue watch <dir> [--submit] [--once] [--taxes-included] [--association-member]
                               [--api-url <url>] [--json]
@@ -395,9 +400,43 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     fail(`Unknown cue subcommand "${action ?? ""}".`, asJson);
   }
 
+  if (domain === "venue" && action === "bar") {
+    const unknown = Object.keys(flags).find((flag) => ![...BAR_FLAGS, "lang", "today", "out", "json"].includes(flag));
+    // A misspelled option would leave a licence out of the total.
+    if (unknown) fail(`Unknown option --${unknown}. Expected: ${BAR_FLAGS.map((flag) => `--${flag}`).join(", ")}.`, asJson);
+    const lang = strFlag(flags, "lang") === "fr" ? "fr" : "en";
+    const answered = BAR_FLAGS.some((flag) => flag in flags);
+    if (!answered && !process.stdin.isTTY) {
+      fail(`No terminal to ask questions in. Give the answers: ${BAR_FLAGS.map((flag) => `--${flag}`).join(", ")}.`, asJson);
+    }
+    let answers;
+    try {
+      answers = answered ? readBarFlags(flags) : await askInTerminal(lang);
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error), asJson);
+    }
+    const report = quoteBar(answers, { today: strFlag(flags, "today") ?? new Date().toISOString().slice(0, 10), lang });
+    const outPath = strFlag(flags, "out");
+    if (outPath) writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    if (asJson) {
+      printJson({ ...report, writtenTo: outPath ?? null });
+    } else {
+      process.stdout.write(formatBarReport(report, lang));
+    }
+    return;
+  }
+
   if (domain === "venue") {
+    const event = flags.event ?? "concert";
+    if (event !== "concert" && event !== "sports") fail('Invalid --event. Expected "concert" or "sports".', asJson);
+    if (event === "sports" && action !== "parse") {
+      fail("Sports events are only estimated: use `palindrom venue parse --event sports`. Nothing is sent to Palindrom.", asJson);
+    }
     if (action === "parse") {
       if (!target) fail("Missing box-office CSV/TSV/XLSX file path.", asJson);
+      if (event === "sports" && boolFlag(flags, "association-member")) {
+        fail("--association-member is for concerts only.", asJson);
+      }
       const today = strFlag(flags, "today") ?? new Date().toISOString().slice(0, 10);
       const res = parseBoxOfficeReportFile(target, {
         today,
@@ -405,18 +444,19 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         associationMember: boolFlag(flags, "association-member"),
       });
       if (!res.ok) fail(res.error, asJson, 2);
+      const report = event === "sports" ? toSportsReport(res.report) : res.report;
       const outPath = strFlag(flags, "out");
       if (outPath) {
-        writeFileSync(outPath, `${JSON.stringify(res.report, null, 2)}\n`, "utf8");
+        writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
       }
       if (asJson) {
-        printJson({ ...res.report, writtenTo: outPath ?? null });
+        printJson({ ...report, writtenTo: outPath ?? null });
       } else if (outPath) {
         process.stdout.write(
-          `Parsed ${res.report.concerts.length} past concerts (taxes: ${res.report.taxes}, est. total: $${res.report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD) -> ${outPath}\n`,
+          `Parsed ${res.report.concerts.length} past ${event === "sports" ? "sports events" : "concerts"} (taxes: ${res.report.taxes}, est. total: $${report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD) -> ${outPath}\n`,
         );
       } else {
-        printJson(res.report);
+        printJson(report);
       }
       return;
     }

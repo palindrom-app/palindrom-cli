@@ -2,7 +2,7 @@
 
 Local-first CLI & role-scoped MCP server for **Palindrom** (*La musique jouée, déclarée et payée*).
 
-- **100 % offline by default**: extract SOCAN/CISAC cue sheets from Pro Tools, EDL, FCPXML/Premiere XML, or DaVinci Resolve CSV, or parse venue box-office reports locally with **zero media files and zero ticket-buyer PII** leaving your workstation.
+- **100 % offline by default**: extract SOCAN/CISAC cue sheets from Premiere Pro `.prproj`, Pro Tools `.ptx`/`.txt`, EDL, FCPXML/Premiere XML, or DaVinci Resolve/Reaper CSV, or estimate venue (concerts, sports, bars/clubs) music licences locally with **zero media files and zero ticket-buyer PII** leaving your workstation.
 - **Optional Palindrom connection**: connect a scoped API key to cryptographically seal cue sheets (Ed25519, `palindrom_producer_...`), push non-PII venue concert aggregates (`palindrom_venue_...`) or send members their statements (`palindrom_society_...`) on `app.palindrom.ca`.
 - **AI-agent native**: deterministic `--json` CLI + role-scoped local MCP server (`palindrom mcp --profile producer|venue`) + ready-to-use `SKILL.md` guides.
 
@@ -53,7 +53,7 @@ palindrom cue extract session.txt --media ./project/music --out cue-sheet.json
 # A Premiere Pro project, without any export (the music files it points to are read too)
 palindrom cue extract Ep01.prproj --out cue-sheet.json
 
-# A Pro Tools session, without any export
+# A Pro Tools session, without any export (the music files it points to are read too)
 palindrom cue extract Ep01.ptx --out cue-sheet.json
 
 # 2. Validate against SOCAN / CISAC rules
@@ -116,7 +116,36 @@ palindrom venue watch ./exports-billetterie --submit --once
 Two options change the result. Give them to `parse` and to `watch`:
 
 - `--taxes-included`: the receipts include GST and QST, which are then removed (÷ 1.14975). When the column does not say that taxes are excluded ("Recettes hors taxes", for example), Palindrom does not guess: `watch --submit` skips the file and says so. Use this option only if the amounts really include taxes; otherwise, rename the column to "Recettes hors taxes".
-- `--association-member`: the venue is a member of CAPACOA, PACT or RIDEAU. The $15 Ré:Sonne fee per concert is left out of the estimate.
+- `--association-member`: the venue is a member of CAPACOA, PACT or RIDEAU. The $15 Ré:Sonne fee per concert is left out of the estimate (concerts only).
+
+### Sports events
+
+Games, races and competitions have another tariff (SOCAN Tariff 9 + Ré:Sonne), declared once per quarter. Without this option they would be counted as concerts, at 3 %:
+
+```bash
+palindrom venue parse rapport-billetterie.xlsx --event sports
+```
+
+The estimate stays on your computer: sports events cannot be sent to Palindrom yet. Keep them apart from your concerts, in their own report. Complimentary tickets are not counted: add each one at half the lowest price paid in its category.
+
+### Bars and clubs
+
+Bars and clubs pay annual licences, by January 31. There is no file to read: the command asks a few questions, then adds up the licences for dancing, karaoke, live musicians and background music. Nothing is sent.
+
+```bash
+palindrom venue bar --lang fr
+# Or give the answers, for a script or an AI assistant:
+palindrom venue bar --open-days 3 --months 12 --dance-capacity 200 --karaoke-days 1 --json
+```
+
+- `--open-days`: days a week the place is open, not only the nights with dancing: the tariff counts opening days.
+- `--dance-capacity`: legal capacity, if people dance to recorded music (a DJ counts).
+- `--performer-fees`: what live musicians are paid in a year.
+- `--area`: square metres with background music. Leave it out if your music supplier already pays the licence.
+
+An option left out means the place does not do this (`--dance-capacity` and `--area` also need `--open-days` and `--months`). Amounts are estimates before taxes. For dancing, they follow the SOCAN tariff published in March 2026 (years 2023 to 2025): Entandem's online form may show a lower amount. Ticketed concerts, and recorded music that accompanies a show, have other tariffs.
+
+### Damaged files
 
 A file whose lines do not match its header (missing quote, extra comma) is refused as a whole: a buyer's name could otherwise land in the artist column.
 In watch mode, a file that could not be sent (network down, server error) is tried again every minute.
@@ -244,7 +273,7 @@ The assistant can only write new `.csv` files, inside your home folder. To allow
 | `PALINDROM_API_URL` | Another Palindrom server. `https` only. |
 | `PALINDROM_OUTPUT_DIR` | Folder where the MCP server may write CSV files (default: your home folder). |
 | `PALINDROM_MCP_SUBMIT` | `allow`: the MCP server sends without asking you. |
-| `XDG_CONFIG_HOME` | Folder that holds `palindrom/config.json` (default: `~/.config`). |
+| `XDG_CONFIG_HOME` | Folder that holds `palindrom/config.json` and `palindrom/approved-members.json` (default: `~/.config`). |
 
 A file can be up to 100 MB. `palindrom --help` lists every command and option.
 

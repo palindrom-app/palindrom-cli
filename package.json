@@ -1,7 +1,7 @@
 {
   "name": "@palindrom-app/cli",
   "version": "0.3.0",
-  "description": "Local-first CLI & MCP server for AV cue sheets (Pro Tools, EDL, FCPXML, Premiere XML, DaVinci Resolve, Reaper) venue box-office reports and collective society statements — Palindrom",
+  "description": "Local-first CLI & MCP server for AV cue sheets (Premiere Pro, Pro Tools, EDL, FCPXML, DaVinci Resolve, Reaper), venue box-office reports & bar/sports licences, and collective society statements — Palindrom",
   "license": "MIT",
   "type": "module",
   "engines": {
