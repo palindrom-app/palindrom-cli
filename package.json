@@ -1,7 +1,7 @@
 {
   "name": "@palindrom-app/cli",
-  "version": "0.2.1",
-  "description": "Local-first CLI & MCP server for AV cue sheets (Pro Tools, EDL, FCPXML, Premiere XML, DaVinci Resolve, Reaper) venue box-office reports and collective society statements — Palindrom",
+  "version": "0.3.0",
+  "description": "Local-first CLI & MCP server for AV cue sheets (Premiere Pro, Pro Tools, EDL, FCPXML, DaVinci Resolve, Reaper), venue box-office reports & bar/sports licences, and collective society statements — Palindrom",
   "license": "MIT",
   "type": "module",
   "engines": {
@@ -15,7 +15,8 @@
     "dist",
     "skills",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md"
   ],
   "scripts": {
     "build": "rm -rf dist && esbuild src/cli.ts --bundle --platform=node --target=node22 --format=esm --outdir=dist --banner:js=\"#!/usr/bin/env node\" && chmod +x dist/cli.js",

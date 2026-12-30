@@ -11,6 +11,9 @@ description: Parse Québec venue box-office reports (Tuxedo, Le Point de Vente, 
 3. **Human approval before submission**: Present the parsed past concerts, skipped upcoming shows, and Tariff 4.A estimate (`3 %`, min `$49.93`, plus `$15` Ré:Sonne unless CAPACOA/PACT/RIDEAU member). NEVER call `palindrom venue submit` (or MCP `palindrom_venue_submit`) until the venue explicitly approves. The MCP tool asks the user itself; if it answers that this client cannot ask, tell the user to run `palindrom venue submit` themselves.
 4. **Palindrom never files to Entandem**: Remind the venue that Palindrom prepares the facts and declaration; the venue always reviews, signs, and sends the declaration to Entandem itself.
 
+5. **Never count a sports event as a concert**: ask whether the report has games, races or competitions. They need their own report and `palindrom venue parse <report> --event sports` (Tariff 9, declared per quarter). They are never submitted to Palindrom.
+6. **Bars and clubs have annual licences, not a licence per concert**: ask how many days a week and months a year they are open, their legal capacity if people dance, karaoke days a week, what they pay live musicians a year, and their area in square metres if they play background music. Then run `palindrom venue bar --open-days … --months … [--dance-capacity …] [--karaoke-days …] [--performer-fees …] [--area …] --json`. Never invent an answer. Show the `notices` with the total.
+
 ## Standard Procedure
 1. **Parse locally** (`.csv`, `.tsv`, or Excel `.xlsx`):
    ```bash

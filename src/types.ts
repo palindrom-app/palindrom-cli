@@ -41,6 +41,11 @@ export const cueItemSchema = z.object({
   timecodeOut: z.string().trim().max(32).nullable().optional(),
   trackName: z.string().trim().max(120).nullable().optional(),
   rawClipName: z.string().trim().max(260).nullable().optional(),
+  /** Read from the music file (`--media`), to help a person identify the work. Kept locally too. */
+  mediaFile: z.string().trim().max(260).nullable().optional(),
+  artist: z.string().trim().max(200).nullable().optional(),
+  isrc: z.string().trim().max(12).nullable().optional(),
+  publisherOrLabel: z.string().trim().max(200).nullable().optional(),
 });
 
 export type CueItem = z.infer<typeof cueItemSchema>;
@@ -54,7 +59,7 @@ export const cueSheetDocumentSchema = z.object({
   territory: z.string().trim().max(8).default("CA"),
   socanSubmittedOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().default(null),
   producerName: z.string().trim().max(160).nullable().optional(),
-  sourceFormat: z.enum(["protools", "edl", "fcpxml", "csv", "manual"]).optional(),
+  sourceFormat: z.enum(["protools", "edl", "fcpxml", "csv", "premiere", "manual"]).optional(),
   cues: z.array(cueItemSchema).default([]),
 });
 
