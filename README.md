@@ -11,11 +11,11 @@ Local-first CLI & role-scoped MCP server for **Palindrom** (*La musique jouée, 
 Requires Node 22+.
 
 ```bash
-npm install -g @palindrom-app/cli@0.2.1
+npm install -g @palindrom-app/cli@0.3.0
 palindrom --help
 ```
 
-To try it without installing, replace `palindrom` with `npx @palindrom-app/cli@0.2.1` in any command below.
+To try it without installing, replace `palindrom` with `npx @palindrom-app/cli@0.3.0` in any command below.
 
 To build it from this repository: `pnpm install && pnpm run build`, then `node dist/cli.js --help`.
 
@@ -33,7 +33,9 @@ The key is saved in `~/.config/palindrom/config.json`, readable by your user acc
 
 ## AV Post-Production (`palindrom cue`)
 
-Supported local exports (no media upload):
+Supported local files (no media upload):
+- **Premiere Pro project `.prproj`**: read directly, no export needed
+- **Pro Tools session `.ptx`** (Pro Tools 10 or later): read directly, no export needed
 - **Pro Tools Session Info `.txt`** (`File → Export → Session Info as Text…` with Track EDL)
 - **CMX 3600 `.edl`** (Avid Media Composer, Premiere Pro, DaVinci Resolve)
 - **FCPXML `.fcpxml` & Premiere XMEML `.xml`**
@@ -45,6 +47,15 @@ palindrom cue extract session.txt --title "Ma série" --broadcaster "ICI Radio-C
 # Only the music tracks of a session that also has dialogue and effects:
 palindrom cue extract session.txt --track "MX|Music|Musique" --out cue-sheet.json
 
+# With the folder that holds the project's music: also fills what the music files say about themselves
+palindrom cue extract session.txt --media ./project/music --out cue-sheet.json
+
+# A Premiere Pro project, without any export (the music files it points to are read too)
+palindrom cue extract Ep01.prproj --out cue-sheet.json
+
+# A Pro Tools session, without any export
+palindrom cue extract Ep01.ptx --out cue-sheet.json
+
 # 2. Validate against SOCAN / CISAC rules
 palindrom cue validate cue-sheet.json
 
@@ -54,6 +65,36 @@ palindrom cue export cue-sheet.json --lang fr --out cue-sheet-socan.csv
 # 4. Optional: submit & seal on Palindrom (requires palindrom_producer_... key)
 palindrom cue submit cue-sheet.json
 ```
+
+### Let a folder do it
+
+```bash
+palindrom cue watch ./series --out ./cue-sheets --broadcaster "Télé-Québec"
+# One pass, for cron or Windows Task Scheduler:
+palindrom cue watch ./series --out ./cue-sheets --once
+```
+
+The editor saves as usual. Every new or changed `.prproj`, `.ptx`, `.edl`, `.fcpxml` or Pro Tools `.txt` in the folder and its subfolders gets a cue sheet (`.csv` for the SOCAN, `.json` for this tool) in the `--out` folder. Nothing is written among the editor's files, and nothing is sent: someone checks the cue sheet, then sends it.
+Correct the cue sheet itself: it is then kept, and later versions are written beside it with `.new` in their name.
+
+### What is read in a Premiere Pro project
+
+- **Kept:** sound files, nested sequences included. A song cut in several pieces that touch is one cue.
+- **Left out:** the sound of video files, muted tracks, clips turned off, and what the Essential Sound panel calls dialogue, effects or ambience.
+- **A voice or an effect recorded in its own file and not marked in Premiere is kept as music.** Use `--track "Musique"` if the tracks have names (`A3 Musique`) or numbers (`A3`).
+- **Several sequences:** the tool asks which one, with `--sequence "Ep01 final"`. It never guesses.
+
+### What is read in a Pro Tools session
+
+- **Kept:** the clips that each audio track plays, clip groups included. When some tracks are named as music (`MX 1`, `MUS_02`, `Musique`, `Songs`…), only those are read, and the tool names the others. Choose yourself with `--track "MX|Source"`.
+- **Left out:** muted clips, muted or inactive tracks, and the former playlists of a track.
+- **Avid does not document this format.** If something is not as expected, the tool stops and asks for the text export instead (`File → Export → Session Info as Text…`). Sessions older than Pro Tools 10 (`.ptf`, `.pts`) also need this export.
+- **Looped clips:** check their duration.
+
+### What `--media` reads
+
+It finds each clip's file by its name, in the folder and its subfolders, and reads its tags (WAV, AIFF, MP3, FLAC, M4A): title, composer and ISWC go in the cue sheet. The artist, the ISRC and the "publisher or label" tag are kept beside, to help you identify the work: an artist is not always the composer, nor a label the publisher.
+The sound is not listened to and nothing is sent. A file without tags, or renamed since the edit, fills nothing. Check the result: a tag is only as good as the person who wrote it.
 
 ## Venues (`palindrom venue`)
 
@@ -163,7 +204,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-cue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli@0.2.1", "mcp", "--profile", "producer"],
+      "args": ["-y", "@palindrom-app/cli@0.3.0", "mcp", "--profile", "producer"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_producer_..."
       }
@@ -178,7 +219,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-venue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli@0.2.1", "mcp", "--profile", "venue"],
+      "args": ["-y", "@palindrom-app/cli@0.3.0", "mcp", "--profile", "venue"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_venue_..."
       }
@@ -189,7 +230,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
 
 The key in `env` is readable in that file. To avoid it, run `palindrom auth login` and remove the whole `env` block; keep `env` if this computer uses both a producer and a venue key.
 
-The version is written on purpose (`@0.2.0`): your key is never given to a release you did not choose. Change it to update.
+The version is written on purpose (`@0.3.0`): your key is never given to a release you did not choose. Change it to update.
 
 The assistant cannot submit on its own: your client shows you what would be sent, and you approve. If your client cannot ask, nothing is sent and you run `palindrom cue submit` or `palindrom venue submit` yourself. To skip the question, set `PALINDROM_MCP_SUBMIT` to `allow` in `env`.
 

@@ -1,5 +1,4 @@
 import { readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   clearLocalConfig,
@@ -12,8 +11,10 @@ import {
   writeLocalConfig,
 } from "./client.js";
 import { formatCueDuration } from "./cue/normalize.js";
-import { extractCueSheet, type SupportedCueFormat } from "./cue/parsers.js";
+import { extractCueFile, type ExtractFileOptions, type ExtractFileResult } from "./cue/file.js";
+import type { SupportedCueFormat } from "./cue/parsers.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "./cue/validate.js";
+import { scanCueFolder, startCueFolderWatch, type CueWatchOutcome } from "./cue/watch.js";
 import { startMcpStdioServer } from "./mcp/stdio.js";
 import { readInputFile } from "./safety/files.js";
 import { createTrackFilter } from "./safety/filter.js";
@@ -79,13 +80,35 @@ function boolFlag(flags: Record<string, string | boolean>, key: string): boolean
   return flags[key] === true || flags[key] === "true";
 }
 
+function cueExtractOptions(flags: Record<string, string | boolean>, asJson: boolean): ExtractFileOptions {
+  const fps = Number(strFlag(flags, "fps") ?? 24);
+  if (!Number.isFinite(fps) || fps <= 0) fail("Invalid --fps value.", asJson);
+  if (flags.media !== undefined && !strFlag(flags, "media")) fail("Missing folder after --media.", asJson);
+  const trackPattern = strFlag(flags, "track");
+  return {
+    format: (strFlag(flags, "format") as SupportedCueFormat | undefined) ?? "auto",
+    fps,
+    trackFilter: trackPattern ? createTrackFilter(trackPattern) : null,
+    productionTitle: strFlag(flags, "title"),
+    episodeTitle: strFlag(flags, "episode") ?? null,
+    broadcaster: strFlag(flags, "broadcaster") ?? null,
+    airDate: strFlag(flags, "air-date") ?? null,
+    mediaFolder: strFlag(flags, "media"),
+    sequence: strFlag(flags, "sequence"),
+  };
+}
+
 function printHelp(): void {
   process.stdout.write(`palindrom v${VERSION} — Local-first CLI & MCP for AV cue sheets, venue box-office reports and society statements
 
 Usage:
   palindrom cue extract <file> [--format auto|protools|edl|fcpxml|csv] [--fps 24] [--track <regex>]
                                [--title <str>] [--episode <str>] [--broadcaster <str>] [--air-date YYYY-MM-DD]
-                               [--out <file.json>] [--json]
+                               [--sequence <name>] [--media <folder>] [--out <file.json>] [--json]
+                               (--media: reads titles, composers and codes written in the music files, never the sound)
+  palindrom cue watch <folder> --out <other folder> [--once] [--interval <seconds>] [--sequence <name>] [--track <regex>]
+                               [--title <str>] [--broadcaster <str>] [--media <folder>] [--lang fr|en] [--json]
+                               (prepares a cue sheet for each new or changed .prproj, .ptx, .edl, .fcpxml or Pro Tools .txt)
   palindrom cue validate <file.json> [--json]
   palindrom cue export <file.json> [--lang fr|en] [--out <file.csv>]
   palindrom cue submit <file.json> [--api-url <url>] [--json]
@@ -222,22 +245,15 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
   if (domain === "cue") {
     if (action === "extract") {
-      if (!target) fail("Missing input file path (Pro Tools .txt, .edl, .fcpxml, or .csv).", asJson);
-      const content = readInputFile(target).toString("utf8");
-      const fpsRaw = strFlag(flags, "fps");
-      const fps = fpsRaw ? Number(fpsRaw) : 24;
-      if (!Number.isFinite(fps) || fps <= 0) fail("Invalid --fps value.", asJson);
-      const trackPattern = strFlag(flags, "track");
-      const result = extractCueSheet(content, {
-        format: (strFlag(flags, "format") as SupportedCueFormat | undefined) ?? "auto",
-        filename: basename(target),
-        fps,
-        trackFilter: trackPattern ? createTrackFilter(trackPattern) : null,
-        productionTitle: strFlag(flags, "title"),
-        episodeTitle: strFlag(flags, "episode") ?? null,
-        broadcaster: strFlag(flags, "broadcaster") ?? null,
-        airDate: strFlag(flags, "air-date") ?? null,
-      });
+      if (!target) fail("Missing input file path (Premiere Pro .prproj, Pro Tools .ptx or .txt, .edl, .fcpxml, or .csv).", asJson);
+      const options = cueExtractOptions(flags, asJson);
+      let result: ExtractFileResult;
+      try {
+        result = extractCueFile(target, options);
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error), asJson);
+      }
+      const media = result.media;
 
       const outPath = strFlag(flags, "out");
       if (outPath) {
@@ -250,8 +266,59 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         process.stdout.write(
           `Extracted ${result.stats.extractedCues} cues (${formatCueDuration(result.stats.totalDurationSeconds)}) from ${result.format} -> ${outPath}\n`,
         );
+        if (media) {
+          process.stdout.write(
+            `Music files: ${media.filesFound} of ${result.stats.extractedCues} cues found · ${media.composersFilled} composers and ${media.iswcFilled} ISWC filled${media.ambiguous ? ` · ${media.ambiguous} left alone (files with the same name disagree)` : ""}\n`,
+          );
+        }
+        for (const text of result.notes ?? []) process.stdout.write(`${printable(text)}\n`);
       } else {
         printJson(result.document);
+      }
+      return;
+    }
+
+    if (action === "watch") {
+      if (!target) fail("Missing folder path to watch for edits.", asJson);
+      const outDirectory = strFlag(flags, "out");
+      if (!outDirectory) fail("Missing --out <folder>: the cue sheets are written there, never among the editor's files.", asJson);
+      const intervalSeconds = Number(strFlag(flags, "interval") ?? 60);
+      if (!Number.isFinite(intervalSeconds) || intervalSeconds < 5) fail("Invalid --interval: 5 seconds or more.", asJson);
+      const options = { ...cueExtractOptions(flags, asJson), directory: target, outDirectory, lang: strFlag(flags, "lang") === "en" ? ("en" as const) : ("fr" as const) };
+
+      const log = (outcome: CueWatchOutcome) => {
+        if (asJson) {
+          process.stdout.write(`${JSON.stringify(outcome)}\n`);
+        } else if (outcome.status === "error") {
+          process.stderr.write(`[error] ${printable(outcome.file)}: ${printable(outcome.error)}\n`);
+        } else if (outcome.status === "no_music") {
+          process.stdout.write(`[no music] ${printable(outcome.file)}\n`);
+        } else {
+          const note = outcome.status === "kept" ? " (your corrected cue sheet was kept: compare the two)" : "";
+          process.stdout.write(
+            `[ready] ${printable(outcome.file)}: ${outcome.cueCount} cues, ${outcome.missingComposers} without composer -> ${printable(outcome.writtenTo)}${note}\n`,
+          );
+          for (const text of outcome.notes) process.stdout.write(`  ${printable(text)}\n`);
+        }
+      };
+
+      if (boolFlag(flags, "once")) {
+        try {
+          const outcomes = scanCueFolder(options, asJson ? undefined : log);
+          if (asJson) printJson({ directory: target, outcomes });
+          if (outcomes.some((outcome) => outcome.status === "error")) process.exitCode = 1;
+        } catch (error) {
+          fail(error instanceof Error ? error.message : String(error), asJson);
+        }
+        return;
+      }
+      if (!asJson) process.stdout.write(`Watching ${printable(target)} for edits... (Ctrl+C to stop)\n`);
+      const handle = startCueFolderWatch(options, log, intervalSeconds * 1000);
+      for (const signal of ["SIGINT", "SIGTERM"] as const) {
+        process.on(signal, () => {
+          handle.close();
+          process.exit(0);
+        });
       }
       return;
     }

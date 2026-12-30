@@ -51,13 +51,13 @@ export function detectCueFormat(content: string, filename?: string): Exclude<Sup
   return "csv";
 }
 
-function isIgnorableClip(name: string): boolean {
+export function isIgnorableClip(name: string): boolean {
   const norm = normalizeText(name);
   if (!norm) return true;
   return /^(fade|crossfade|xfade|silence|room tone|ambience|sfx|foley|bip|2pop|2 pop|tone|1khz|slug|bl)\b/.test(norm);
 }
 
-function inferUsageFromContext(trackName: string | null, rawClipName: string): CueItem["usageType"] {
+export function inferUsageFromContext(trackName: string | null, rawClipName: string): CueItem["usageType"] {
   const combined = `${trackName ?? ""} ${rawClipName}`;
   const norm = normalizeText(combined.replace(/[_-]/g, " "));
   if (/\b(main title|opening|generique debut|ouverture|mt)\b/.test(norm)) return "main_title";

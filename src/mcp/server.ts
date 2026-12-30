@@ -1,9 +1,9 @@
-import { basename } from "node:path";
 import { resolveCredentials, submitCueSheet, submitVenueConcerts } from "../client.js";
-import { extractCueSheet, type SupportedCueFormat } from "../cue/parsers.js";
+import { extractCueFile } from "../cue/file.js";
+import type { SupportedCueFormat } from "../cue/parsers.js";
 import { formatCueDuration } from "../cue/normalize.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "../cue/validate.js";
-import { readInputFile, writeAssistantCsv } from "../safety/files.js";
+import { writeAssistantCsv } from "../safety/files.js";
 import { createTrackFilter } from "../safety/filter.js";
 import { printable } from "../safety/text.js";
 import { cueSheetDocumentSchema, type PalindromProfile, venueConcertsDocumentSchema } from "../types.js";
@@ -46,13 +46,14 @@ const PRODUCER_TOOLS: readonly McpToolDef[] = [
     name: "palindrom_cue_extract",
     annotations: LOCAL_READ,
     description:
-      "Deterministically extracts music cues (exact timecodes and durations) from a local Pro Tools Session Info .txt, CMX 3600 .edl, FCPXML/Premiere .xml, or DaVinci Resolve/Reaper .csv file. Runs 100% locally; no media files ever leave the workstation.",
+      "Deterministically extracts music cues (exact timecodes and durations) from a local Premiere Pro project (.prproj, no export needed; also reads the tags of its music files), Pro Tools session (.ptx, Pro Tools 10 or later: tell the user what `notes` says) or Session Info .txt, CMX 3600 .edl, FCPXML/Premiere .xml, or DaVinci Resolve/Reaper .csv file. Runs 100% locally; no media files ever leave the workstation.",
     inputSchema: {
       type: "object",
       properties: {
         filePath: { type: "string", description: "Absolute or relative path to the local NLE/DAW export file." },
         format: { type: "string", enum: ["auto", "protools", "edl", "fcpxml", "csv"] },
         fps: { type: "number", description: "Frame rate for SMPTE timecode duration math (default: 24)." },
+        sequence: { type: "string", description: "Premiere Pro only: name of the sequence to read, when the project holds several. Ask the user, never guess." },
         trackRegex: { type: "string", description: "Optional regex to keep only specific tracks (e.g. 'MX|Music')." },
         productionTitle: { type: "string" },
         episodeTitle: { type: "string" },
@@ -202,11 +203,10 @@ export async function callMcpTool(
   if (name === "palindrom_cue_extract") {
     const filePath = typeof args.filePath === "string" ? args.filePath : "";
     if (!filePath) return { isError: true, data: { error: "filePath is required." } };
-    const content = readInputFile(filePath).toString("utf8");
     const trackFilter = typeof args.trackRegex === "string" && args.trackRegex.trim() ? createTrackFilter(args.trackRegex) : null;
-    const result = extractCueSheet(content, {
+    const result = extractCueFile(filePath, {
       format: (args.format as SupportedCueFormat | undefined) ?? "auto",
-      filename: basename(filePath),
+      sequence: typeof args.sequence === "string" && args.sequence.trim() ? args.sequence : undefined,
       fps: typeof args.fps === "number" ? args.fps : 24,
       trackFilter,
       productionTitle: typeof args.productionTitle === "string" ? args.productionTitle : undefined,
