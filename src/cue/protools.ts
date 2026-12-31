@@ -131,7 +131,11 @@ function readSources(data: Buffer, tree: Block[]): Source[] {
     .filter((node) => node.kind === 2)
     .map(({ name, parent }) => {
       const folders: string[] = [];
-      for (let node = nodes[parent]; node && folders.length < nodes.length; node = nodes[node.parent]) folders.unshift(node.name);
+      const visited = new Set<number>();
+      for (let idx = parent; idx < nodes.length && !visited.has(idx); idx = nodes[idx]!.parent) {
+        visited.add(idx);
+        folders.unshift(nodes[idx]!.name);
+      }
       const path = [...folders, name].join("/");
       return {
         name,
@@ -363,7 +367,15 @@ function readSession(content: Buffer, options: { trackFilter?: TrackFilter | nul
   let read = 0;
 
   /** `origin` is where the group starts, `from` and `to` the part of it that is heard: seconds. */
-  const collect = (entries: Entry[], track: string, place: (entry: Entry) => number, from: number, to: number, depth: number) => {
+  const collect = (
+    entries: Entry[],
+    track: string,
+    place: (entry: Entry) => number,
+    from: number,
+    to: number,
+    depth: number,
+    baseTicks = 0,
+  ) => {
     for (const entry of entries) {
       if (entry.kind === "fade") continue;
       read += 1;
@@ -372,13 +384,14 @@ function readSession(content: Buffer, options: { trackFilter?: TrackFilter | nul
         skipped += 1;
         continue;
       }
+      const timelineTicks = baseTicks + (entry.musical ? entry.position : 0);
       if (entry.kind === "group") {
         const group = groups[entry.index];
         const inside = group && grouped[group.playlist];
         if (!group || !inside || depth >= MAX_GROUPS) throw new ProToolsReadError("unexpected clip group");
         const start = place(entry);
         const seconds = (value: number, musical: boolean) =>
-          musical ? tempo(entry.position + value) - tempo(entry.position) : value / sampleRate;
+          musical ? tempo(timelineTicks + value) - tempo(timelineTicks) : value / sampleRate;
         const musical = entry.musical && inside.entries.some((member) => member.musical);
         const shift = seconds(group.offset, musical);
         collect(
@@ -388,6 +401,7 @@ function readSession(content: Buffer, options: { trackFilter?: TrackFilter | nul
           Math.max(from, start),
           Math.min(to, start + seconds(group.length, musical)),
           depth + 1,
+          musical ? Math.max(0, timelineTicks - group.offset) : timelineTicks,
         );
         continue;
       }
@@ -406,7 +420,7 @@ function readSession(content: Buffer, options: { trackFilter?: TrackFilter | nul
         const loop = entry.loop;
         if (loop[0] === 2 && loop.length >= 47) {
           const once = number(loop, 39, 7);
-          length = loop.readUInt32LE(27) * (loop[46] === 0x40 ? tempo(entry.position + once) - tempo(entry.position) : once / sampleRate);
+          length = loop.readUInt32LE(27) * (loop[46] === 0x40 ? tempo(timelineTicks + once) - tempo(timelineTicks) : once / sampleRate);
         }
       }
       const heard = { start: Math.max(start, from, 0), end: Math.min(start + length, to) };
@@ -443,7 +457,7 @@ function readSession(content: Buffer, options: { trackFilter?: TrackFilter | nul
   if (looped.length > 0) notes.push(`Looped clips, check their duration: ${names(looped)}.`);
   if (!timecode) notes.push("Unknown timecode: times are counted from the session's start.");
 
-  const merged = mergePieces(pieces, (piece) => recordingOf(piece.source.name), 1);
+  const merged = mergePieces(pieces, (piece) => recordingOf(piece.source.filePath ?? piece.source.name), 1);
   const time = timecode ?? clock;
   return {
     skipped,

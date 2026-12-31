@@ -11,11 +11,11 @@ Local-first CLI & role-scoped MCP server for **Palindrom** (*La musique jouée, 
 Requires Node 22+.
 
 ```bash
-npm install -g @palindrom-app/cli@0.3.0
+npm install -g @palindrom-app/cli@0.3.1
 palindrom --help
 ```
 
-To try it without installing, replace `palindrom` with `npx @palindrom-app/cli@0.3.0` in any command below.
+To try it without installing, replace `palindrom` with `npx @palindrom-app/cli@0.3.1` in any command below.
 
 To build it from this repository: `pnpm install && pnpm run build`, then `node dist/cli.js --help`.
 
@@ -107,7 +107,7 @@ palindrom venue parse rapport-billetterie.xlsx --out concerts.json
 # 2. Optional: push aggregates to Palindrom (requires palindrom_venue_... key)
 palindrom venue submit concerts.json
 
-# 3. Folder-watch mode for ticketing systems without an API (drop file -> auto-sync)
+# 3. Folder-watch mode for ticketing systems without an API (drop file -> auto-sync; polls every 60 s or --interval <seconds>)
 palindrom venue watch ./exports-billetterie --submit
 # Or one-shot batch for cron / scheduled tasks:
 palindrom venue watch ./exports-billetterie --submit --once
@@ -139,7 +139,7 @@ palindrom venue bar --open-days 3 --months 12 --dance-capacity 200 --karaoke-day
 ```
 
 - `--open-days`: days a week the place is open, not only the nights with dancing: the tariff counts opening days.
-- `--dance-capacity`: legal capacity, if people dance to recorded music (a DJ counts).
+- `--dance-capacity`: legal capacity of the room where people dance to recorded music (a DJ counts).
 - `--performer-fees`: what live musicians are paid in a year.
 - `--area`: square metres with background music. Leave it out if your music supplier already pays the licence.
 
@@ -233,7 +233,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-cue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli@0.3.0", "mcp", "--profile", "producer"],
+      "args": ["-y", "@palindrom-app/cli@0.3.1", "mcp", "--profile", "producer"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_producer_..."
       }
@@ -248,7 +248,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-venue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli@0.3.0", "mcp", "--profile", "venue"],
+      "args": ["-y", "@palindrom-app/cli@0.3.1", "mcp", "--profile", "venue"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_venue_..."
       }
@@ -259,7 +259,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
 
 The key in `env` is readable in that file. To avoid it, run `palindrom auth login` and remove the whole `env` block; keep `env` if this computer uses both a producer and a venue key.
 
-The version is written on purpose (`@0.3.0`): your key is never given to a release you did not choose. Change it to update.
+The version is written on purpose (`@0.3.1`): your key is never given to a release you did not choose. Change it to update.
 
 The assistant cannot submit on its own: your client shows you what would be sent, and you approve. If your client cannot ask, nothing is sent and you run `palindrom cue submit` or `palindrom venue submit` yourself. To skip the question, set `PALINDROM_MCP_SUBMIT` to `allow` in `env`.
 
@@ -273,7 +273,7 @@ The assistant can only write new `.csv` files, inside your home folder. To allow
 | `PALINDROM_API_URL` | Another Palindrom server. `https` only. |
 | `PALINDROM_OUTPUT_DIR` | Folder where the MCP server may write CSV files (default: your home folder). |
 | `PALINDROM_MCP_SUBMIT` | `allow`: the MCP server sends without asking you. |
-| `XDG_CONFIG_HOME` | Folder that holds `palindrom/config.json` and `palindrom/approved-members.json` (default: `~/.config`). |
+| `XDG_CONFIG_HOME` | Folder that holds `palindrom/config.json`, `palindrom/approved-members.json` and `palindrom/society-watch-state.json` (default: `~/.config`). |
 
 A file can be up to 100 MB. `palindrom --help` lists every command and option.
 

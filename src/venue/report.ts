@@ -1,5 +1,6 @@
 import { normalizeText, parseIsoDate } from "../cue/normalize.js";
 import { readInputFile } from "../safety/files.js";
+import { decodeText } from "../safety/text.js";
 import { parseDelimited } from "../society/split.js";
 import type { VenueConcertItem } from "../types.js";
 import { parseXlsxTable } from "./xlsx.js";
@@ -106,7 +107,7 @@ const AMOUNT_NAMES = [
   "amount",
 ];
 
-const NOT_RECEIPTS = /frais|fees?\b|tax|tps|tvq|gst|qst|rembours|refund|rabais|discount|nombre|number|quantit|billets|tickets/;
+const NOT_RECEIPTS = /frais|fees?\b|tax|tps|tvq|gst|qst|rembours|refund|rabais|discount|nombre|number|quantit|\bqte\b|\bnb\b/;
 
 function findColumn(headers: readonly string[], names: readonly string[]): string | null {
   const known = new Map(headers.map((header) => [normalizeText(header), header]));
@@ -143,13 +144,17 @@ function dayOrder(dates: readonly string[]): DayOrder | null {
 }
 
 function splitDateTime(value: string): { day: string; time: string } {
-  const match = /^(\S+?)(?:[T\s]+(\d{1,2}\s?[:h].*))?$/i.exec(value.trim().slice(0, 100));
+  const match = /^([^\sTt]+)(?:(?:[Tt]|\s+(?:[-–—]\s*)?)(\S.*))?$/.exec(value.trim().slice(0, 100));
   return { day: match?.[1] ?? "", time: match?.[2] ?? "" };
 }
 
 function parseDay(day: string, order: DayOrder | null): string | null {
   const iso = parseIsoDate(day);
   if (iso) return iso;
+  if (/^\d{4}[/.]\d{1,2}[/.]\d{1,2}$/.test(day)) {
+    const normalizedIso = parseIsoDate(day.replace(/[/.]/g, "-"));
+    if (normalizedIso) return normalizedIso;
+  }
   const match = SLASHED.exec(day);
   if (!match || !order) return null;
   const [, first, second, year] = match;
@@ -157,7 +162,10 @@ function parseDay(day: string, order: DayOrder | null): string | null {
 }
 
 export function parseTime(value: string | null | undefined): string {
-  const match = /^(\d{1,2})\s?[:h]\s?(\d{2})?(?::\d{2}(?:\.\d+)?)?\s*(am|pm)?$/i.exec(value?.trim() ?? "");
+  const match =
+    /^(\d{1,2})(?:\s?[:h]\s?(\d{2})?(?::\d{2}(?:\.\d+)?)?|\s*(?=(?:am|pm)\b))\s*(?:(am|pm)|(?:z|[+-]\d{2}:?\d{2}))?$/i.exec(
+      value?.trim() ?? "",
+    );
   if (!match) return "";
   const half = match[3]?.toLowerCase();
   let hour = Number(match[1]);
@@ -170,7 +178,13 @@ export function parseTime(value: string | null | undefined): string {
 
 function parseDecimal(raw: string | undefined): number | null {
   if (!raw) return null;
-  const cleaned = raw.replace(/\u00a0/g, " ").replace(/[$€£\s]/g, "").trim();
+  let text = raw.replace(/\u00a0/g, " ").trim();
+  let negative = false;
+  if (text.startsWith("(") && text.endsWith(")")) {
+    negative = true;
+    text = text.slice(1, -1).trim();
+  }
+  const cleaned = text.replace(/\b(?:CAD|USD|EUR|CA)\b/gi, "").replace(/[$€£\s]/g, "").trim();
   if (!cleaned) return null;
   // Support French decimals like `1 234,50` or English `1,234.50`
   const hasComma = cleaned.includes(",");
@@ -181,10 +195,17 @@ function parseDecimal(raw: string | undefined): number | null {
       ? cleaned.replace(/\./g, "").replace(",", ".")
       : cleaned.replace(/,/g, "");
   } else if (hasComma) {
-    normalized = /,\d{1,2}$/.test(cleaned) ? cleaned.replace(",", ".") : cleaned.replace(/,/g, "");
+    if (/^-?\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+      normalized = cleaned.replace(/,/g, "");
+    } else if (/^-?\d+,\d+$/.test(cleaned)) {
+      normalized = cleaned.replace(",", ".");
+    } else {
+      return null;
+    }
   }
   const num = Number(normalized);
-  return Number.isFinite(num) ? num : null;
+  if (!Number.isFinite(num)) return null;
+  return negative ? -Math.abs(num) : num;
 }
 
 export type ParsedVenueReport = {
@@ -199,12 +220,17 @@ export type ParsedVenueReport = {
     combinedTotalBeforeTaxes: number;
     currency: "CAD";
   };
+  notices: string[];
 };
 
 export function parseBoxOfficeReportTable(
   table: { headers: readonly string[]; rows: readonly Record<string, string>[] },
   options: { today: string; taxesIncluded?: boolean; associationMember?: boolean },
 ): { ok: true; report: ParsedVenueReport } | { ok: false; error: string } {
+  const today = parseIsoDate(options.today);
+  if (!today) {
+    return { ok: false, error: `Invalid reference date "${options.today}". Expected YYYY-MM-DD.` };
+  }
   const { headers, rows } = table;
   if (headers.length === 0) {
     return { ok: false, error: "Empty box-office report." };
@@ -228,7 +254,7 @@ export function parseBoxOfficeReportTable(
   for (const row of rows) {
     const dated = splitDateTime(row[dateColumn] ?? "");
     const performedOn = parseDay(dated.day, order);
-    if (!performedOn && SLASHED.test(dated.day)) {
+    if (!performedOn && !order && SLASHED.test(dated.day)) {
       return { ok: false, error: "Ambiguous date format (DD/MM vs MM/DD cannot be determined safely)." };
     }
     const artist = (row[showColumn] ?? "").trim().slice(0, 200);
@@ -250,18 +276,24 @@ export function parseBoxOfficeReportTable(
   }
 
   const all = [...byConcert.values()];
-  if (all.length === 0 || all.some((c) => c.cents < 0)) {
+  if (all.length === 0) {
     return { ok: false, error: "No valid non-negative concert receipts found in report." };
   }
 
   const past = all
-    .filter((c) => c.performedOn <= options.today)
+    .filter((c) => c.performedOn <= today)
     .sort((a, b) => a.performedOn.localeCompare(b.performedOn) || a.startTime.localeCompare(b.startTime));
 
-  const effectiveTaxes: "excluded" | "unknown" = options.taxesIncluded ? "excluded" : amountColumn.taxes;
+  if (past.some((c) => c.cents < 0)) {
+    return { ok: false, error: "No valid non-negative concert receipts found in report." };
+  }
+
+  // Never strip taxes a second time when the column already declares pre-tax amounts.
+  const shouldStripTaxes = Boolean(options.taxesIncluded) && amountColumn.taxes !== "excluded";
+  const effectiveTaxes: "excluded" | "unknown" = shouldStripTaxes ? "excluded" : amountColumn.taxes;
   const concerts: VenueConcertItem[] = past.map((c) => {
     const rawAmount = roundCents(c.cents / 100);
-    const amountBeforeTaxes = options.taxesIncluded ? stripQuebecTaxes(rawAmount) : rawAmount;
+    const amountBeforeTaxes = shouldStripTaxes ? stripQuebecTaxes(rawAmount) : rawAmount;
     return {
       artist: c.artist,
       performedOn: c.performedOn,
@@ -277,6 +309,21 @@ export function parseBoxOfficeReportTable(
   );
   const resoundTotal = options.associationMember ? 0 : roundCents(concerts.length * RESOUND_FEE);
 
+  const notices: string[] = [];
+  if (concerts.some((c) => c.isFree)) {
+    notices.push(
+      "Free concerts: SOCAN Tariff 4.A is 3% of performer fees (min. $49.93). The estimate uses the $49.93 floor because box-office reports do not include performer fees.",
+    );
+  }
+  if (!options.associationMember && concerts.length > 0) {
+    notices.push(
+      "Ré:Sonne ($15/concert) applies only when recorded music is played (pre-show, intermission, backing tracks, DJ). Omit it for purely live concerts without recorded music.",
+    );
+  }
+  if (concerts.length > 0) {
+    notices.push("Estimates follow SOCAN Tariff 4.A (popular music concerts). Classical concerts follow SOCAN Tariff 4.B.");
+  }
+
   return {
     ok: true,
     report: {
@@ -291,6 +338,7 @@ export function parseBoxOfficeReportTable(
         combinedTotalBeforeTaxes: roundCents(socanTariff4ATotal + resoundTotal),
         currency: "CAD",
       },
+      notices,
     },
   };
 }
@@ -322,5 +370,5 @@ export function parseBoxOfficeReportFile(
       return { ok: false, error: error instanceof Error ? error.message : "Invalid .xlsx file." };
     }
   }
-  return parseBoxOfficeReportCsv(readInputFile(filePath).toString("utf8"), options);
+  return parseBoxOfficeReportCsv(decodeText(readInputFile(filePath)), options);
 }

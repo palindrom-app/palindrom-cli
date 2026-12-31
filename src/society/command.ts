@@ -110,7 +110,7 @@ export async function runSociety(action: string | undefined, target: string | un
         else printOutcome(outcome);
       }
     };
-    if (flags.once === true) {
+    if (flags.once === true || flags.once === "true") {
       const outcomes = await pass();
       report(outcomes);
       return outcomes.some(hasFailed) ? 1 : 0;
@@ -121,7 +121,7 @@ export async function runSociety(action: string | undefined, target: string | un
         report(await pass());
       } catch (error) {
         // Network down, server restarting: the next pass tries again.
-        process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+        process.stderr.write(`Error: ${printable(error instanceof Error ? error.message : String(error))}\n`);
       }
       await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
     }

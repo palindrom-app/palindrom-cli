@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { realpathSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import {
   clearLocalConfig,
@@ -10,9 +10,9 @@ import {
   submitVenueConcerts,
   writeLocalConfig,
 } from "./client.js";
-import { formatCueDuration } from "./cue/normalize.js";
+import { formatCueDuration, parseIsoDate } from "./cue/normalize.js";
 import { extractCueFile, type ExtractFileOptions, type ExtractFileResult } from "./cue/file.js";
-import type { SupportedCueFormat } from "./cue/parsers.js";
+import { SUPPORTED_CUE_FORMATS, type SupportedCueFormat } from "./cue/parsers.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "./cue/validate.js";
 import { scanCueFolder, startCueFolderWatch, type CueWatchOutcome } from "./cue/watch.js";
 import { startMcpStdioServer } from "./mcp/stdio.js";
@@ -20,7 +20,7 @@ import { readInputFile } from "./safety/files.js";
 import { createTrackFilter } from "./safety/filter.js";
 import { readSecret } from "./safety/prompt.js";
 import { assertSecureUrl } from "./safety/request.js";
-import { printable } from "./safety/text.js";
+import { localIsoDate, printable } from "./safety/text.js";
 import {
   cueSheetDocumentSchema,
   PALINDROM_PROFILES,
@@ -39,7 +39,17 @@ type ParsedArgs = {
   flags: Record<string, string | boolean>;
 };
 
-function parseArgs(argv: readonly string[]): ParsedArgs {
+const BOOLEAN_FLAGS = new Set([
+  "help",
+  "version",
+  "json",
+  "once",
+  "submit",
+  "taxes-included",
+  "association-member",
+]);
+
+export function parseArgs(argv: readonly string[]): ParsedArgs {
   const positionals: string[] = [];
   const flags: Record<string, string | boolean> = {};
   for (let i = 0; i < argv.length; i += 1) {
@@ -55,7 +65,7 @@ function parseArgs(argv: readonly string[]): ParsedArgs {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (next && !next.startsWith("-")) {
+        if (!BOOLEAN_FLAGS.has(key) && next && !next.startsWith("-")) {
           flags[key] = next;
           i += 1;
         } else {
@@ -82,19 +92,62 @@ function boolFlag(flags: Record<string, string | boolean>, key: string): boolean
   return flags[key] === true || flags[key] === "true";
 }
 
+function readJsonFile(path: string, asJson: boolean): unknown {
+  try {
+    return JSON.parse(readInputFile(path).toString("utf8")) as unknown;
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error), asJson, 2);
+  }
+}
+
+function writeOutFile(path: string, content: string, asJson: boolean): void {
+  try {
+    writeFileSync(path, content, "utf8");
+  } catch (error) {
+    fail(error instanceof Error ? error.message : String(error), asJson);
+  }
+}
+
+function validIsoDateFlag(flags: Record<string, string | boolean>, key: string, asJson: boolean): string | null {
+  const raw = strFlag(flags, key);
+  if (raw === undefined) {
+    if (flags[key] !== undefined) fail(`Invalid --${key} value. Expected YYYY-MM-DD.`, asJson);
+    return null;
+  }
+  const iso = parseIsoDate(raw);
+  if (!iso) fail(`Invalid --${key} value "${raw}". Expected YYYY-MM-DD.`, asJson);
+  return iso;
+}
+
 function cueExtractOptions(flags: Record<string, string | boolean>, asJson: boolean): ExtractFileOptions {
-  const fps = Number(strFlag(flags, "fps") ?? 24);
-  if (!Number.isFinite(fps) || fps <= 0) fail("Invalid --fps value.", asJson);
+  let fps: number | undefined;
+  if (flags.fps !== undefined) {
+    fps = Number(strFlag(flags, "fps"));
+    if (!Number.isFinite(fps) || fps <= 0) fail("Invalid --fps value.", asJson);
+  }
   if (flags.media !== undefined && !strFlag(flags, "media")) fail("Missing folder after --media.", asJson);
+  const airDate = validIsoDateFlag(flags, "air-date", asJson);
   const trackPattern = strFlag(flags, "track");
+  let trackFilter = null;
+  if (trackPattern) {
+    try {
+      trackFilter = createTrackFilter(trackPattern);
+    } catch (error) {
+      fail(error instanceof Error ? error.message : String(error), asJson);
+    }
+  }
+  const rawFormat = strFlag(flags, "format");
+  if (flags.format !== undefined && (!rawFormat || !SUPPORTED_CUE_FORMATS.includes(rawFormat as SupportedCueFormat))) {
+    fail(`Invalid --format "${String(rawFormat ?? "")}". Expected: ${SUPPORTED_CUE_FORMATS.join(", ")}.`, asJson);
+  }
   return {
-    format: (strFlag(flags, "format") as SupportedCueFormat | undefined) ?? "auto",
+    format: (rawFormat as SupportedCueFormat | undefined) ?? "auto",
     fps,
-    trackFilter: trackPattern ? createTrackFilter(trackPattern) : null,
+    trackFilter,
     productionTitle: strFlag(flags, "title"),
     episodeTitle: strFlag(flags, "episode") ?? null,
     broadcaster: strFlag(flags, "broadcaster") ?? null,
-    airDate: strFlag(flags, "air-date") ?? null,
+    airDate,
     mediaFolder: strFlag(flags, "media"),
     sequence: strFlag(flags, "sequence"),
   };
@@ -121,7 +174,7 @@ Usage:
                       [--open-days 1-7] [--months 1-12] [--dance-capacity <people>] [--karaoke-days 0-7]
                       [--performer-fees <$ per year>] [--area <m²>] [--out <file.json>] [--json]
   palindrom venue submit <concerts.json> [--api-url <url>] [--json]
-  palindrom venue watch <dir> [--submit] [--once] [--taxes-included] [--association-member]
+  palindrom venue watch <dir> [--submit] [--once] [--interval <seconds>] [--taxes-included] [--association-member]
                               [--api-url <url>] [--json]
 
   palindrom society members [--json]
@@ -193,12 +246,21 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     if (action === "login") {
       const visible = strFlag(flags, "key");
       if (visible) process.stderr.write("Warning: --key stays in your shell history. Next time, run `palindrom auth login` alone.\n");
-      const apiKey = visible ?? (await readSecret("Palindrom API key (hidden): "));
+      let apiKey: string;
+      try {
+        apiKey = visible ?? (await readSecret("Palindrom API key (hidden): "));
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error), asJson);
+      }
       if (!apiKey) fail("Missing API key: palindrom_producer_..., palindrom_venue_... or palindrom_society_...", asJson);
       const detected = keyOwner(apiKey);
       if (!detected) fail("Key must start with palindrom_producer_, palindrom_venue_ or palindrom_society_.", asJson);
       const apiUrl = strFlag(flags, "api-url") ?? DEFAULT_API_URL;
-      assertSecureUrl(apiUrl);
+      try {
+        assertSecureUrl(apiUrl);
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error), asJson);
+      }
       const savedAt = writeLocalConfig({ apiKey, apiUrl });
       if (asJson) {
         printJson({ ok: true, profile: detected, apiUrl, configPath: savedAt });
@@ -262,7 +324,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
       const outPath = strFlag(flags, "out");
       if (outPath) {
-        writeFileSync(outPath, `${JSON.stringify(result.document, null, 2)}\n`, "utf8");
+        writeOutFile(outPath, `${JSON.stringify(result.document, null, 2)}\n`, asJson);
       }
 
       if (asJson) {
@@ -330,7 +392,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
     if (action === "validate") {
       if (!target) fail("Missing cue sheet JSON file path.", asJson);
-      const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+      const raw = readJsonFile(target, asJson);
       const parsed = cueSheetDocumentSchema.safeParse(raw);
       if (!parsed.success) fail(`Invalid cue sheet JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
       const validation = validateCueSheet(parsed.data);
@@ -353,7 +415,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
     if (action === "export") {
       if (!target) fail("Missing cue sheet JSON file path.", asJson);
-      const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+      const raw = readJsonFile(target, asJson);
       const parsed = cueSheetDocumentSchema.safeParse(raw);
       if (!parsed.success) fail(`Invalid cue sheet JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
       const validation = validateCueSheet(parsed.data);
@@ -364,7 +426,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       const csv = buildSocanCueSheetCsv(parsed.data, lang);
       const outPath = strFlag(flags, "out");
       if (outPath) {
-        writeFileSync(outPath, csv, "utf8");
+        writeOutFile(outPath, `\ufeff${csv}\r\n`, asJson);
         if (asJson) {
           printJson({ ok: true, writtenTo: outPath, cueCount: validation.cueCount, warnings: validation.warnings });
         } else {
@@ -378,9 +440,13 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
     if (action === "submit") {
       if (!target) fail("Missing cue sheet JSON file path.", asJson);
-      const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+      const raw = readJsonFile(target, asJson);
       const parsed = cueSheetDocumentSchema.safeParse(raw);
       if (!parsed.success) fail(`Invalid cue sheet JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
+      const validation = validateCueSheet(parsed.data);
+      if (!validation.valid) {
+        fail(`Cannot submit invalid cue sheet: ${validation.errors.map((e) => e.code).join(", ")}`, asJson, 2);
+      }
       const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
       if (!creds.apiKey) {
         fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login`.", asJson);
@@ -415,9 +481,10 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     } catch (error) {
       fail(error instanceof Error ? error.message : String(error), asJson);
     }
-    const report = quoteBar(answers, { today: strFlag(flags, "today") ?? new Date().toISOString().slice(0, 10), lang });
+    const today = validIsoDateFlag(flags, "today", asJson) ?? localIsoDate();
+    const report = quoteBar(answers, { today, lang });
     const outPath = strFlag(flags, "out");
-    if (outPath) writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+    if (outPath) writeOutFile(outPath, `${JSON.stringify(report, null, 2)}\n`, asJson);
     if (asJson) {
       printJson({ ...report, writtenTo: outPath ?? null });
     } else {
@@ -437,7 +504,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       if (event === "sports" && boolFlag(flags, "association-member")) {
         fail("--association-member is for concerts only.", asJson);
       }
-      const today = strFlag(flags, "today") ?? new Date().toISOString().slice(0, 10);
+      const today = validIsoDateFlag(flags, "today", asJson) ?? localIsoDate();
       const res = parseBoxOfficeReportFile(target, {
         today,
         taxesIncluded: boolFlag(flags, "taxes-included"),
@@ -447,7 +514,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       const report = event === "sports" ? toSportsReport(res.report) : res.report;
       const outPath = strFlag(flags, "out");
       if (outPath) {
-        writeFileSync(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf8");
+        writeOutFile(outPath, `${JSON.stringify(report, null, 2)}\n`, asJson);
       }
       if (asJson) {
         printJson({ ...report, writtenTo: outPath ?? null });
@@ -455,6 +522,11 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         process.stdout.write(
           `Parsed ${res.report.concerts.length} past ${event === "sports" ? "sports events" : "concerts"} (taxes: ${res.report.taxes}, est. total: $${report.estimates.combinedTotalBeforeTaxes.toFixed(2)} CAD) -> ${outPath}\n`,
         );
+        if ("notices" in report) {
+          for (const note of report.notices) process.stdout.write(`  Note: ${printable(note)}\n`);
+        } else if ("notice" in report) {
+          process.stdout.write(`  Note: ${printable(report.notice)}\n`);
+        }
       } else {
         printJson(report);
       }
@@ -463,7 +535,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
     if (action === "submit") {
       if (!target) fail("Missing parsed venue concerts JSON file path.", asJson);
-      const raw = JSON.parse(readFileSync(target, "utf8")) as unknown;
+      const raw = readJsonFile(target, asJson);
       const parsed = venueConcertsDocumentSchema.safeParse(raw);
       if (!parsed.success) fail(`Invalid concerts JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
       const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
@@ -517,14 +589,18 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         }
       };
 
+      const intervalSeconds = Number(strFlag(flags, "interval") ?? 60);
+      if (!Number.isFinite(intervalSeconds) || intervalSeconds < 5) fail("Invalid --interval: 5 seconds or more.", asJson);
+
       const watchOpts = {
         directory: target,
-        today: strFlag(flags, "today"),
+        today: validIsoDateFlag(flags, "today", asJson) ?? undefined,
         taxesIncluded: boolFlag(flags, "taxes-included"),
         associationMember: boolFlag(flags, "association-member"),
         submit: shouldSubmit,
         apiKey: creds.apiKey,
         apiUrl: creds.apiUrl,
+        pollMs: intervalSeconds * 1000,
         onOutcome: once ? undefined : logOutcome,
       };
 
@@ -535,11 +611,12 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         } else {
           for (const outcome of outcomes) logOutcome(outcome);
         }
+        if (outcomes.some((outcome) => outcome.status === "error")) process.exitCode = 1;
         return;
       }
 
       if (!asJson) {
-        process.stdout.write(`Watching ${target} for box-office reports (.csv, .tsv, .xlsx)... (Ctrl+C to stop)\n`);
+        process.stdout.write(`Watching ${printable(target)} for box-office reports (.csv, .tsv, .xlsx)... (Ctrl+C to stop)\n`);
       }
       const handle = startVenueFolderWatch(watchOpts);
       process.on("SIGINT", () => {
@@ -561,7 +638,15 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
 // Run when executed directly. npm starts the binary through a link named `palindrom`: compare real paths, not names.
 const entryFile = process.argv[1];
-if (entryFile && realpathSync(entryFile) === realpathSync(fileURLToPath(import.meta.url))) {
+let isMain = false;
+if (entryFile) {
+  try {
+    isMain = realpathSync(entryFile) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    isMain = false;
+  }
+}
+if (isMain) {
   void runCli(process.argv.slice(2)).catch((error: unknown) => {
     const message = error instanceof Error ? error.message : String(error);
     process.stderr.write(`Error: ${printable(message)}\n`);

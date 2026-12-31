@@ -1,4 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { decodeText } from "../safety/text.js";
 
 /** What a music file says about itself. Read from its header: the sound is never read. */
 export type MusicTags = {
@@ -28,20 +29,12 @@ function clean(value: string | undefined): string | null {
   return !text || text.length > 200 || PLACEHOLDER.test(text) ? null : text;
 }
 
-function decodeUnmarked(bytes: Buffer): string {
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-  } catch {
-    return new TextDecoder("windows-1252").decode(bytes);
-  }
-}
-
 function joinValues(text: string): string {
   return text.split("\0").map((part) => part.trim()).filter(Boolean).join(", ");
 }
 
 function decodeId3Text(encoding: number, bytes: Buffer): string {
-  if (encoding === 0) return decodeUnmarked(bytes);
+  if (encoding === 0) return decodeText(bytes);
   if (encoding === 3) return bytes.toString("utf8");
   const bigEndian = encoding === 2 || (bytes[0] === 0xfe && bytes[1] === 0xff);
   // Every value may start with its own byte order mark.
@@ -93,9 +86,10 @@ export function parseId3(tag: Buffer): RawTags {
     // Compressed or encrypted text is not read.
     if (frameFlags & (version === 3 ? 0xc0 : version === 4 ? 0x0c : 0)) continue;
     if (version === 4) {
+      // Unsynchronisation wraps the whole frame body (including group ID and data length indicator), so undo it first.
+      if (frameFlags & 0x02 || flags & 0x80) data = removeUnsync(data);
       if (frameFlags & 0x40) data = data.subarray(1);
       if (frameFlags & 0x01) data = data.subarray(4);
-      if (frameFlags & 0x02 || flags & 0x80) data = removeUnsync(data);
     } else if (version === 3 && frameFlags & 0x20) {
       data = data.subarray(1);
     }
@@ -129,22 +123,25 @@ function readChunkedFile(file: Source, bigEndian: boolean): RawTags {
     const id = header.toString("latin1", 0, 4);
     let size = bigEndian ? header.readUInt32BE(4) : header.readUInt32LE(4);
     const start = at + 8;
-    if (id === "ds64") dataSize64 = Number(file.read(start, 16).readBigUInt64LE(8));
+    if (id === "ds64") {
+      const ds64 = file.read(start, 16);
+      if (ds64.length >= 16) dataSize64 = Number(ds64.readBigUInt64LE(8));
+    }
     if (id === "data" && size === 0xffffffff && dataSize64 !== null) size = dataSize64;
     const body = () => file.read(start, Math.min(size, MAX_TAG_BYTES));
     if (/^id3 $/i.test(id)) {
       id3 = { ...readId3At(file, start, size), ...id3 };
     } else if (bigEndian && id === "NAME") {
-      plain.title ??= decodeUnmarked(body());
+      plain.title ??= decodeText(body());
     } else if (bigEndian && id === "AUTH") {
-      plain.artist ??= decodeUnmarked(body());
+      plain.artist ??= decodeText(body());
     } else if (!bigEndian && id === "LIST" && file.read(start, 4).toString("latin1") === "INFO") {
       const list = body();
       // `ISRC` is not read here: in a LIST INFO chunk it means "source", not the recording code.
       for (let p = 4; p + 8 <= list.length; ) {
         const key = list.toString("latin1", p, p + 4);
         const length = list.readUInt32LE(p + 4);
-        const text = decodeUnmarked(list.subarray(p + 8, p + 8 + length)).split("\0")[0]!;
+        const text = decodeText(list.subarray(p + 8, p + 8 + length)).split("\0")[0]!;
         if (key === "INAM") plain.title ??= text;
         if (key === "IART") plain.artist ??= text;
         p += 8 + length + (length % 2);
@@ -208,19 +205,38 @@ function readMp4(file: Source): RawTags {
   let at = 0;
   for (let n = 0; n < MAX_CHUNKS && at + 8 <= file.size; n += 1) {
     const header = file.read(at, 16);
+    if (header.length < 8) break;
     let size = header.readUInt32BE(0);
-    if (size === 1 && header.length === 16) size = Number(header.readBigUInt64BE(8));
+    let headerSize = 8;
+    if (size === 1) {
+      if (header.length < 16) break;
+      size = Number(header.readBigUInt64BE(8));
+      headerSize = 16;
+    }
     if (size === 0) size = file.size - at;
-    if (size < 8) break;
+    if (size < headerSize) break;
     if (header.toString("latin1", 4, 8) === "moov") {
       const child = (list: Atom[], type: string) => list.find((atom) => atom.type === type)?.body ?? Buffer.alloc(0);
-      const moov = atoms(file.read(at + 8, Math.min(size - 8, MAX_TAG_BYTES)));
+      const moov = atoms(file.read(at + headerSize, Math.min(size - headerSize, MAX_TAG_BYTES)));
       const meta = child(atoms(child(moov, "udta")), "meta");
       for (const item of atoms(child(atoms(meta.subarray(4)), "ilst"))) {
         const parts = atoms(item.body);
-        const value = parts.filter((p) => p.type === "data").map((p) => p.body.toString("utf8", 8)).join("\0");
+        const value = parts
+          .filter((p) => p.type === "data" && p.body.length >= 8)
+          .map((p) => {
+            const dataType = p.body.readUInt32BE(0);
+            const payload = p.body.subarray(8);
+            return dataType === 2 ? new TextDecoder("utf-16be").decode(payload) : payload.toString("utf8");
+          })
+          .join("\0");
         const name = item.type === "----" ? child(parts, "name").toString("utf8", 4).toLowerCase() : "";
-        const field = MP4_FIELDS[item.type] ?? (name === "isrc" || name === "iswc" ? name : undefined);
+        const field =
+          MP4_FIELDS[item.type] ??
+          (name === "isrc" || name === "iswc"
+            ? name
+            : name === "publisher" || name === "label"
+              ? "publisherOrLabel"
+              : undefined);
         if (field && value) tags[field] ??= joinValues(value);
       }
       return tags;

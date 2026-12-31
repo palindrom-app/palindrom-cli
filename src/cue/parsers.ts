@@ -2,8 +2,10 @@ import type { TrackFilter } from "../safety/filter.js";
 import { xmlElements } from "../safety/xml.js";
 import type { CueItem, CueSheetDocument } from "../types.js";
 import { cleanClipTitle, normalizeCueUsageType, normalizeIswc, normalizeText, parseCueDurationSeconds, smpteToSeconds } from "./normalize.js";
+import { mergePieces } from "./pieces.js";
 
-export type SupportedCueFormat = "auto" | "protools" | "edl" | "fcpxml" | "csv";
+export const SUPPORTED_CUE_FORMATS = ["auto", "protools", "edl", "fcpxml", "csv"] as const;
+export type SupportedCueFormat = (typeof SUPPORTED_CUE_FORMATS)[number];
 
 export type ExtractCueOptions = {
   format?: SupportedCueFormat;
@@ -33,7 +35,7 @@ export function detectCueFormat(content: string, filename?: string): Exclude<Sup
   const ext = filename?.toLowerCase().split(".").pop() ?? "";
   const head = content.slice(0, 2000);
 
-  if (ext === "edl" || /^TITLE:/m.test(head) && /^\d{3}\s+\S+\s+(?:A\d*|AA|AA\/V|V|B)\s+/m.test(head)) {
+  if (ext === "edl" || (/^TITLE:/m.test(head) && /^\d{3,4}\s+\S+\s+(?:A\d*|AA|AA\/V|V\d*|B|NONE)\s+/m.test(head))) {
     return "edl";
   }
   if (ext === "fcpxml" || /<fcpxml\b|<xmeml\b/i.test(head)) {
@@ -54,53 +56,85 @@ export function detectCueFormat(content: string, filename?: string): Exclude<Sup
 export function isIgnorableClip(name: string): boolean {
   const norm = normalizeText(name);
   if (!norm) return true;
-  return /^(fade|crossfade|xfade|silence|room tone|ambience|sfx|foley|bip|2pop|2 pop|tone|1khz|slug|bl)\b/.test(norm);
+  // Only drop bare technical markers for `fade`/`silence`/`tone` so real songs ("Fade Into You", "Silence") are never lost.
+  if (/^(?:fade(?:\s*(?:in|out))?|crossfade|xfade|silence|tone)(?:\s*\d+)?$/.test(norm)) return true;
+  return /^(?:crossfade|xfade|room tone|ambience|sfx|foley|bip|2\s*pop|1\s*khz|test tone|bars? tone|slug|bl)\b/.test(norm);
 }
+
+const UPPER_CODE = (code: string) => new RegExp(`(?:^|[^A-Za-z0-9])${code}(?:[^A-Za-z0-9]|$)`);
 
 export function inferUsageFromContext(trackName: string | null, rawClipName: string): CueItem["usageType"] {
   const combined = `${trackName ?? ""} ${rawClipName}`;
   const norm = normalizeText(combined.replace(/[_-]/g, " "));
-  if (/\b(main title|opening|generique debut|ouverture|mt)\b/.test(norm)) return "main_title";
-  if (/\b(end title|end credits|closing|generique fin|et)\b/.test(norm)) return "end_title";
-  if (/\b(logo|bumper|stinger|sting|indicatif|lt)\b/.test(norm)) return "logo_bumper";
+  // Short 2-letter CISAC codes (MT/ET/LT) are matched in uppercase only so French "et" ("and") never triggers `end_title`.
+  if (/\b(main title|opening|generique debut|ouverture)\b/.test(norm) || UPPER_CODE("MT").test(combined)) return "main_title";
+  if (/\b(end title|end credits|closing|generique fin|generique de fin)\b/.test(norm) || UPPER_CODE("ET").test(combined)) return "end_title";
+  if (/\b(logo|bumper|stinger|sting|indicatif)\b/.test(norm) || UPPER_CODE("LT").test(combined)) return "logo_bumper";
   if (/\b(vocal|vox|chant)\b/.test(norm)) return "background_vocal";
   return "background_instrumental";
 }
 
+function parseProToolsTimecodeFormat(value: string): number | null {
+  const match = /(\d+(?:\.\d+)?)/.exec(value);
+  if (!match) return null;
+  const rate = Number(match[1]);
+  return Number.isFinite(rate) && rate > 0 ? rate : null;
+}
+
 /**
  * Parses Pro Tools Session Info `.txt` exports (`File -> Export -> Session Info as Text...` with Track EDL checked).
- * Deterministic: reads `TRACK NAME:` headers and tab-separated `CHANNEL / EVENT / CLIP NAME / START TIME / END TIME / DURATION` rows.
+ * Deterministic: reads `TRACK NAME:` headers and tab-separated `CHANNEL / EVENT / CLIP NAME / START TIME / END TIME / DURATION / STATE` rows.
  */
 export function parseProToolsSessionText(
   content: string,
-  options: { fps: number; trackFilter: TrackFilter | null },
+  options: { fps?: number; trackFilter: TrackFilter | null },
 ): { sessionName: string | null; cues: CueItem[]; skipped: number } {
   const lines = content.split(/\r?\n/);
   let sessionName: string | null = null;
+  let detectedFps: number | null = null;
   let currentTrack: string | null = null;
+  let trackSilent = false;
   let inTrackTable = false;
-  let colIndex = { clip: -1, start: -1, end: -1, duration: -1 };
+  let colIndex = { channel: -1, event: -1, clip: -1, start: -1, end: -1, duration: -1, state: -1 };
+  let seenTrackEvents = new Set<string>();
   const cues: CueItem[] = [];
   let skipped = 0;
 
   for (const rawLine of lines) {
     const line = rawLine.trimEnd();
+    const trimmed = line.trim();
 
-    const sessionMatch = /^SESSION NAME:\s*(.+)$/i.exec(line.trim());
+    const sessionMatch = /^SESSION NAME:\s*(.+)$/i.exec(trimmed);
     if (sessionMatch) {
       sessionName = sessionMatch[1]!.trim();
       continue;
     }
 
-    const trackMatch = /^TRACK NAME:\s*(.+)$/i.exec(line.trim());
-    if (trackMatch) {
-      currentTrack = trackMatch[1]!.trim();
-      inTrackTable = false;
-      colIndex = { clip: -1, start: -1, end: -1, duration: -1 };
+    const tcFormatMatch = /^TIMECODE FORMAT:\s*(.+)$/i.exec(trimmed);
+    if (tcFormatMatch) {
+      detectedFps = parseProToolsTimecodeFormat(tcFormatMatch[1]!);
       continue;
     }
 
-    if (!line.trim()) {
+    const trackMatch = /^TRACK NAME:\s*(.+)$/i.exec(trimmed);
+    if (trackMatch) {
+      currentTrack = trackMatch[1]!.trim();
+      trackSilent = false;
+      inTrackTable = false;
+      seenTrackEvents = new Set<string>();
+      colIndex = { channel: -1, event: -1, clip: -1, start: -1, end: -1, duration: -1, state: -1 };
+      continue;
+    }
+
+    if (!inTrackTable && currentTrack) {
+      const trackStateMatch = /^STATE:\s*(.*)$/i.exec(trimmed);
+      if (trackStateMatch) {
+        if (/\b(?:muted|inactive)\b/i.test(trackStateMatch[1]!)) trackSilent = true;
+        continue;
+      }
+    }
+
+    if (!trimmed) {
       inTrackTable = false;
       continue;
     }
@@ -108,17 +142,30 @@ export function parseProToolsSessionText(
     const cols = line.split("\t").map((c) => c.trim());
     if (cols.some((c) => /^CLIP NAME$/i.test(c)) && cols.some((c) => /^DURATION$/i.test(c) || /^START TIME$/i.test(c))) {
       colIndex = {
+        channel: cols.findIndex((c) => /^CHANNEL$/i.test(c)),
+        event: cols.findIndex((c) => /^EVENT$/i.test(c)),
         clip: cols.findIndex((c) => /^CLIP NAME$/i.test(c)),
         start: cols.findIndex((c) => /^START TIME$/i.test(c)),
         end: cols.findIndex((c) => /^END TIME$/i.test(c)),
         duration: cols.findIndex((c) => /^DURATION$/i.test(c)),
+        state: cols.findIndex((c) => /^STATE$/i.test(c)),
       };
       inTrackTable = colIndex.clip >= 0;
       continue;
     }
 
     if (!inTrackTable) continue;
-    if (options.trackFilter && currentTrack && !options.trackFilter.test(currentTrack)) {
+    if (trackSilent) {
+      skipped += 1;
+      continue;
+    }
+    if (options.trackFilter && (!currentTrack || !options.trackFilter.test(currentTrack))) {
+      skipped += 1;
+      continue;
+    }
+
+    const state = colIndex.state >= 0 ? cols[colIndex.state] ?? "" : "";
+    if (/^muted$/i.test(state)) {
       skipped += 1;
       continue;
     }
@@ -133,10 +180,23 @@ export function parseProToolsSessionText(
     const tcOut = colIndex.end >= 0 ? cols[colIndex.end] || null : null;
     const rawDuration = colIndex.duration >= 0 ? cols[colIndex.duration] || null : null;
 
-    let durationSeconds = parseCueDurationSeconds(rawDuration, options.fps);
+    // Deduplicate stereo/multi-channel rows (CHANNEL 2, 3...) for the same clip/timecode on the same track.
+    const channel = colIndex.channel >= 0 ? Number(cols[colIndex.channel]) : 1;
+    const event = colIndex.event >= 0 ? cols[colIndex.event] ?? "" : "";
+    const cleanedTitle = cleanClipTitle(rawClipName);
+    if (event || tcIn || tcOut) {
+      const eventKey = tcIn && tcOut ? `${tcIn}|${tcOut}|${cleanedTitle.toLowerCase()}` : `${event}|${tcIn ?? ""}|${tcOut ?? ""}`;
+      if (channel > 1 && seenTrackEvents.has(eventKey)) {
+        continue;
+      }
+      seenTrackEvents.add(eventKey);
+    }
+
+    const fps = options.fps ?? detectedFps ?? 24;
+    let durationSeconds = parseCueDurationSeconds(rawDuration, fps);
     if ((durationSeconds === null || durationSeconds <= 0) && tcIn && tcOut) {
-      const sIn = smpteToSeconds(tcIn, options.fps);
-      const sOut = smpteToSeconds(tcOut, options.fps);
+      const sIn = smpteToSeconds(tcIn, fps);
+      const sOut = smpteToSeconds(tcOut, fps);
       if (sIn !== null && sOut !== null && sOut > sIn) {
         durationSeconds = Math.max(1, Math.round(sOut - sIn));
       }
@@ -182,6 +242,7 @@ export function parseEdl(
   type PendingEvent = {
     reel: string;
     track: string;
+    isAudio: boolean;
     recIn: string;
     recOut: string;
     durationSeconds: number;
@@ -191,6 +252,11 @@ export function parseEdl(
 
   const flush = () => {
     if (!pending) return;
+    if (!pending.isAudio) {
+      skipped += 1;
+      pending = null;
+      return;
+    }
     const rawName = pending.clipName ?? pending.reel;
     if (options.trackFilter && !options.trackFilter.test(pending.track)) {
       skipped += 1;
@@ -236,9 +302,10 @@ export function parseEdl(
       const track = eventMatch[3]!.toUpperCase();
       const recIn = eventMatch[6]!;
       const recOut = eventMatch[7]!;
+      const isAudio = /[AB]/.test(track);
 
-      // Only audio-bearing tracks (skip pure video edits `V`, `V1`, etc.)
-      if (!/[AB]/.test(track)) {
+      // Keep `NONE` pending in case a following `AUD  3  4` line declares audio tracks A3+.
+      if (!isAudio && track !== "NONE") {
         skipped += 1;
         continue;
       }
@@ -246,12 +313,21 @@ export function parseEdl(
       const sIn = smpteToSeconds(recIn, options.fps);
       const sOut = smpteToSeconds(recOut, options.fps);
       const durationSeconds = sIn !== null && sOut !== null && sOut > sIn ? Math.max(1, Math.round(sOut - sIn)) : 0;
-      pending = { reel, track, recIn, recOut, durationSeconds, clipName: null };
+      pending = { reel, track, isAudio, recIn, recOut, durationSeconds, clipName: null };
       continue;
     }
 
     if (pending) {
-      const clipMatch = /^\*\s*FROM CLIP NAME:\s*(.+)$/i.exec(line);
+      const audMatch = /^AUD\s+([\d\s]+)$/i.exec(line);
+      if (audMatch) {
+        const channels = audMatch[1]!.trim().split(/\s+/).map((n) => `A${n}`);
+        if (channels.length > 0) {
+          pending.isAudio = true;
+          pending.track = pending.track === "NONE" ? channels.join("/") : `${pending.track}/${channels.join("/")}`;
+        }
+        continue;
+      }
+      const clipMatch = /^\*\s*(?:FROM\s+)?(?:AUDIO\s+)?CLIP\s+NAME:\s*(.+)$/i.exec(line);
       if (clipMatch) {
         pending.clipName = clipMatch[1]!.trim();
       }
@@ -298,91 +374,137 @@ export function parseFcpxml(
   const projectMatch = /<project\b[^<>]*\bname="([^"<]+)"/i.exec(content) ?? sequenceName(content);
   const title = projectMatch ? decodeXmlEntities(projectMatch[1]!.trim()) : null;
 
+  const isXmeml = /<xmeml\b/i.test(content);
+
   // 1) FCPXML <asset-clip ...> and <audio ...>
-  const fcpxmlRegex = /<(asset-clip|audio)\b([^<>]*)>/gi;
-  let match: RegExpExecArray | null;
-  while ((match = fcpxmlRegex.exec(content)) !== null) {
-    const tagType = match[1]!.toLowerCase();
-    const attrs = match[2] ?? "";
-    const name = xmlAttr(attrs, "name");
-    const role = xmlAttr(attrs, "audioRole") ?? xmlAttr(attrs, "role") ?? (tagType === "audio" ? "audio" : null);
-    const durationRaw = xmlAttr(attrs, "duration");
-    const offsetRaw = xmlAttr(attrs, "offset");
+  if (!isXmeml) {
+    const fcpxmlRegex = /<(asset-clip|audio)\b([^<>]*)>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = fcpxmlRegex.exec(content)) !== null) {
+      const tagType = match[1]!.toLowerCase();
+      const attrs = match[2] ?? "";
+      const name = xmlAttr(attrs, "name");
+      const role = xmlAttr(attrs, "audioRole") ?? xmlAttr(attrs, "role") ?? (tagType === "audio" ? "audio" : null);
+      const durationRaw = xmlAttr(attrs, "duration");
+      const offsetRaw = xmlAttr(attrs, "offset");
 
-    // For <asset-clip>, require an audio/music role (or explicit track filter) so we don't accidentally pull video-only clips.
-    if (tagType === "asset-clip" && role && !/(music|musique|audio|score|song|soundtrack)/i.test(role)) {
-      skipped += 1;
-      continue;
-    }
-    if (options.trackFilter && role && !options.trackFilter.test(role)) {
-      skipped += 1;
-      continue;
-    }
-    if (!name || isIgnorableClip(name)) {
-      skipped += 1;
-      continue;
-    }
-    const durationSeconds = parseCueDurationSeconds(durationRaw, options.fps);
-    if (!durationSeconds || durationSeconds <= 0) {
-      skipped += 1;
-      continue;
-    }
-
-    cues.push({
-      cueNumber: String(cues.length + 1),
-      cueTitle: cleanClipTitle(name).slice(0, 200),
-      iswc: null,
-      composer: null,
-      publisherName: null,
-      usageType: inferUsageFromContext(role, name),
-      durationSeconds,
-      declaredShare: null,
-      timecodeIn: offsetRaw,
-      timecodeOut: null,
-      trackName: role,
-      rawClipName: name.slice(0, 260),
-    });
-  }
-
-  // 2) Premiere Pro XMEML <audio> ... <clipitem> blocks
-  if (cues.length === 0 && /<xmeml\b/i.test(content)) {
-    let audioBlock = "";
-    for (const audio of xmlElements(content, "audio")) {
-      if (audio.selfClosing) continue;
-      audioBlock = audio.body;
-      break;
-    }
-    for (const { body } of xmlElements(audioBlock, "clipitem")) {
-      const nameMatch = /<name>([^<]+)<\/name>/i.exec(body);
-      const startMatch = /<start>(-?\d+)<\/start>/i.exec(body);
-      const endMatch = /<end>(-?\d+)<\/end>/i.exec(body);
-      const tbMatch = /<timebase>(\d+)<\/timebase>/i.exec(body);
-      const rawName = nameMatch ? decodeXmlEntities(nameMatch[1]!.trim()) : "";
-      if (!rawName || isIgnorableClip(rawName)) {
+      if (options.trackFilter) {
+        if (!role || !options.trackFilter.test(role)) {
+          skipped += 1;
+          continue;
+        }
+      } else if (tagType === "asset-clip" && (!role || !/(music|musique|audio|score|song|soundtrack)/i.test(role))) {
+        // For <asset-clip>, require an explicit audio/music role so video-only clips are never pulled in.
         skipped += 1;
         continue;
       }
-      const tb = tbMatch ? Number(tbMatch[1]) : options.fps;
-      const startF = startMatch ? Number(startMatch[1]) : -1;
-      const endF = endMatch ? Number(endMatch[1]) : -1;
-      const durationSeconds = startF >= 0 && endF > startF ? Math.max(1, Math.round((endF - startF) / Math.max(1, tb))) : 0;
-      if (durationSeconds <= 0) {
+      if (!name || isIgnorableClip(name)) {
         skipped += 1;
         continue;
       }
+      const durationSeconds = parseCueDurationSeconds(durationRaw, options.fps);
+      if (!durationSeconds || durationSeconds <= 0) {
+        skipped += 1;
+        continue;
+      }
+
       cues.push({
         cueNumber: String(cues.length + 1),
-        cueTitle: cleanClipTitle(rawName).slice(0, 200),
+        cueTitle: cleanClipTitle(name).slice(0, 200),
         iswc: null,
         composer: null,
         publisherName: null,
-        usageType: inferUsageFromContext("audio", rawName),
+        usageType: inferUsageFromContext(role, name),
+        durationSeconds,
+        declaredShare: null,
+        timecodeIn: offsetRaw,
+        timecodeOut: null,
+        trackName: role,
+        rawClipName: name.slice(0, 260),
+      });
+    }
+  }
+
+  // 2) Premiere Pro XMEML <audio> ... <track> ... <clipitem> blocks
+  if (isXmeml) {
+    type XmemlPiece = { rawName: string; trackName: string; start: number; end: number };
+    const pieces: XmemlPiece[] = [];
+    for (const audio of xmlElements(content, "audio")) {
+      if (audio.selfClosing || !/<clipitem[\s>]/i.test(audio.body)) continue;
+      const tracks = [...xmlElements(audio.body, "track")];
+      const trackBlocks = tracks.length > 0 ? tracks.map((t, idx) => ({ body: t.body, index: idx + 1 })) : [{ body: audio.body, index: 0 }];
+      for (const trackBlock of trackBlocks) {
+        const beforeClips = trackBlock.body.split(/<clipitem[\s>]/i)[0] ?? "";
+        if (/<enabled>\s*false\s*<\/enabled>/i.test(beforeClips)) {
+          skipped += [...xmlElements(trackBlock.body, "clipitem")].length;
+          continue;
+        }
+        const trackNameTag = /<name>([^<]+)<\/name>/i.exec(beforeClips);
+        const trackLabel = trackNameTag
+          ? decodeXmlEntities(trackNameTag[1]!.trim())
+          : trackBlock.index > 0
+            ? `A${trackBlock.index}`
+            : "audio";
+        for (const { body } of xmlElements(trackBlock.body, "clipitem")) {
+          if (options.trackFilter && !options.trackFilter.test(trackLabel)) {
+            skipped += 1;
+            continue;
+          }
+          if (/<enabled>\s*false\s*<\/enabled>/i.test(body)) {
+            skipped += 1;
+            continue;
+          }
+          const nameMatch = /<name>([^<]+)<\/name>/i.exec(body);
+          const startMatch = /<start>(-?\d+)<\/start>/i.exec(body);
+          const endMatch = /<end>(-?\d+)<\/end>/i.exec(body);
+          const inMatch = /<in>(-?\d+)<\/in>/i.exec(body);
+          const outMatch = /<out>(-?\d+)<\/out>/i.exec(body);
+          const tbMatch = /<timebase>(\d+)<\/timebase>/i.exec(body);
+          const rawName = nameMatch ? decodeXmlEntities(nameMatch[1]!.trim()) : "";
+          if (!rawName || isIgnorableClip(rawName)) {
+            skipped += 1;
+            continue;
+          }
+          const tb = Math.max(1, tbMatch ? Number(tbMatch[1]) : options.fps);
+          const startF = startMatch ? Number(startMatch[1]) : -1;
+          const endF = endMatch ? Number(endMatch[1]) : -1;
+          const inF = inMatch ? Number(inMatch[1]) : -1;
+          const outF = outMatch ? Number(outMatch[1]) : -1;
+          let startSec: number;
+          let endSec: number;
+          if (startF >= 0 && endF > startF) {
+            startSec = startF / tb;
+            endSec = endF / tb;
+          } else if (inF >= 0 && outF > inF) {
+            // Crossfaded clips use `-1` for `<start>` or `<end>`; fall back to source `<in>`/`<out>` duration.
+            const duration = (outF - inF) / tb;
+            startSec = startF >= 0 ? startF / tb : endF >= 0 ? Math.max(0, endF / tb - duration) : inF / tb;
+            endSec = startSec + duration;
+          } else {
+            skipped += 1;
+            continue;
+          }
+          pieces.push({ rawName, trackName: trackLabel, start: startSec, end: endSec });
+        }
+      }
+    }
+    const stripChannel = (name: string) => name.toLowerCase().replace(/\.(?:l|r|c|ls|rs|lfe|a\d+)(?=\.[a-z0-9]+$|$)/, "");
+    const merged = mergePieces(pieces, (p) => stripChannel(p.rawName), 1);
+    for (const piece of merged) {
+      const durationSeconds = Math.max(1, Math.round(piece.end - piece.start));
+      cues.push({
+        cueNumber: String(cues.length + 1),
+        cueTitle: cleanClipTitle(piece.rawName).slice(0, 200),
+        iswc: null,
+        composer: null,
+        publisherName: null,
+        usageType: inferUsageFromContext(piece.trackName, piece.rawName),
         durationSeconds,
         declaredShare: null,
         timecodeIn: null,
         timecodeOut: null,
-        trackName: "audio",
-        rawClipName: rawName.slice(0, 260),
+        trackName: piece.trackName,
+        rawClipName: piece.rawName.slice(0, 260),
       });
     }
   }
@@ -393,11 +515,27 @@ export function parseFcpxml(
 /** RFC-4180 aware CSV/TSV parser supporting comma, semicolon, and tab delimiters. */
 export function parseDelimitedTable(content: string): { headers: string[]; rows: Record<string, string>[] } {
   const cleaned = content.replace(/^\uFEFF/, "");
-  const firstLine = cleaned.split(/\r?\n/).find((l) => l.trim().length > 0) ?? "";
+  const headerStart = cleaned.replace(/^(?:[ \t]*\r?\n)+/, "");
+  // Extract first logical header record outside quotes so quoted commas/newlines don't confuse delimiter detection.
+  let unquotedHeader = "";
+  let inQ = false;
+  for (let i = 0; i < headerStart.length; i += 1) {
+    const ch = headerStart[i]!;
+    if (inQ) {
+      if (ch === '"' && headerStart[i + 1] === '"') i += 1;
+      else if (ch === '"') inQ = false;
+    } else if (ch === '"') {
+      inQ = true;
+    } else if (ch === "\n" || ch === "\r") {
+      break;
+    } else {
+      unquotedHeader += ch;
+    }
+  }
   const counts = {
-    "\t": (firstLine.match(/\t/g) ?? []).length,
-    ";": (firstLine.match(/;/g) ?? []).length,
-    ",": (firstLine.match(/,/g) ?? []).length,
+    "\t": (unquotedHeader.match(/\t/g) ?? []).length,
+    ";": (unquotedHeader.match(/;/g) ?? []).length,
+    ",": (unquotedHeader.match(/,/g) ?? []).length,
   };
   const delimiter = counts["\t"] >= counts[";"] && counts["\t"] >= counts[","] && counts["\t"] > 0
     ? "\t"
@@ -421,8 +559,9 @@ export function parseDelimitedTable(content: string): { headers: string[]; rows:
       } else {
         field += ch;
       }
-    } else if (ch === '"') {
+    } else if (ch === '"' && field.trim() === "") {
       inQuotes = true;
+      field = "";
     } else if (ch === delimiter) {
       row.push(field.trim());
       field = "";
@@ -497,7 +636,7 @@ export function parseCueCsv(
       skipped += 1;
       continue;
     }
-    if (options.trackFilter && track && !options.trackFilter.test(track)) {
+    if (options.trackFilter && (!track || !options.trackFilter.test(track))) {
       skipped += 1;
       continue;
     }
@@ -544,6 +683,9 @@ export function parseCueCsv(
 
 /** Deterministic extraction entry point for Pro Tools `.txt`, EDL, FCPXML/Premiere XML, and Resolve/Reaper CSV. */
 export function extractCueSheet(content: string, options: ExtractCueOptions = {}): ExtractCueResult {
+  if (options.format !== undefined && !SUPPORTED_CUE_FORMATS.includes(options.format)) {
+    throw new Error(`Invalid format "${String(options.format)}". Expected: ${SUPPORTED_CUE_FORMATS.join(", ")}.`);
+  }
   const format = options.format && options.format !== "auto" ? options.format : detectCueFormat(content, options.filename);
   const fps = options.fps ?? 24;
   const trackFilter = options.trackFilter ?? null;
@@ -553,7 +695,7 @@ export function extractCueSheet(content: string, options: ExtractCueOptions = {}
   let skippedEntries = 0;
 
   if (format === "protools") {
-    const res = parseProToolsSessionText(content, { fps, trackFilter });
+    const res = parseProToolsSessionText(content, { fps: options.fps, trackFilter });
     detectedTitle = res.sessionName;
     cues = res.cues;
     skippedEntries = res.skipped;

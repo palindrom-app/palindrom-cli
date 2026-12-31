@@ -184,10 +184,6 @@ settings:
 importers:
 
   .:
-    dependencies:
-      zod:
-        specifier: ^4.3.6
-        version: 4.6.7
     devDependencies:
       '@types/node':
         specifier: ^22.19.0
@@ -204,6 +200,9 @@ importers:
       vitest:
         specifier: ^4.1.0
         version: 4.1.12(@types/node@22.20.8)(vite@8.4.6(@types/node@22.20.8)(esbuild@0.25.12)(tsx@4.23.16))
+      zod:
+        specifier: ^4.3.6
+        version: 4.6.7
 
 packages:
 

@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { readInputFile } from "../safety/files.js";
+import { decodeText } from "../safety/text.js";
 import { addMediaTags, AUDIO_EXTENSION, type MediaStats } from "./media.js";
 import { extractCueSheet, type ExtractCueOptions, type ExtractCueResult } from "./parsers.js";
 import { parsePremiereProject, type PremiereMedia } from "./premiere.js";
@@ -13,6 +14,8 @@ const PRO_TOOLS_SESSION = /\.pt[xfs]$/i;
 export type ExtractFileOptions = Omit<ExtractCueOptions, "filename"> & {
   /** Folder where the music files are looked up by name. */
   mediaFolder?: string;
+  /** Optional pre-built media folder index (reused across files in `cue watch`). */
+  mediaIndex?: Map<string, string[]>;
   /** Premiere Pro: which edit to read, when the project holds several. */
   sequence?: string;
 };
@@ -42,13 +45,17 @@ function locate(media: PremiereMedia, projectPath: string): string | null {
 
 /** Reads an edit (Premiere Pro project, Pro Tools session, or export of another software), then the tags of its music files. */
 export function extractCueFile(path: string, options: ExtractFileOptions = {}): ExtractFileResult {
-  const { mediaFolder, sequence, ...rest } = options;
+  const { mediaFolder, mediaIndex, sequence, ...rest } = options;
   const content = readInputFile(path);
+  const fallbackTitle = basename(path).replace(/\.[^.]+$/, "");
   const isSession = PRO_TOOLS_SESSION.test(path);
   if (!isSession && !PREMIERE_PROJECT.test(path)) {
-    const result = extractCueSheet(content.toString("utf8"), { ...rest, filename: basename(path) });
-    if (!mediaFolder) return result;
-    const { document, stats } = addMediaTags(result.document, { folder: mediaFolder });
+    const result = extractCueSheet(decodeText(content), { ...rest, filename: basename(path) });
+    const withTitle = result.document.productionTitle
+      ? result.document
+      : { ...result.document, productionTitle: fallbackTitle };
+    if (!mediaFolder && !mediaIndex) return { ...result, document: withTitle };
+    const { document, stats } = addMediaTags(withTitle, { folder: mediaFolder, index: mediaIndex });
     return { ...result, document, media: stats };
   }
 
@@ -56,9 +63,12 @@ export function extractCueFile(path: string, options: ExtractFileOptions = {}): 
   const project = session ?? parsePremiereProject(content, { trackFilter: rest.trackFilter, sequence });
   const format = session ? "protools" : "premiere";
   // An empty list, read as a CSV, gives the sheet's other fields their usual defaults.
-  const empty = extractCueSheet("", { ...rest, format: "csv", productionTitle: rest.productionTitle?.trim() || basename(path).replace(/\.[^.]+$/, "") });
+  const empty = extractCueSheet("", { ...rest, format: "csv", productionTitle: rest.productionTitle?.trim() || fallbackTitle });
   const files = project.media.map((media) => locate(media, path));
-  const { document, stats } = addMediaTags({ ...empty.document, sourceFormat: format, cues: project.cues }, { folder: mediaFolder, files });
+  const { document, stats } = addMediaTags(
+    { ...empty.document, sourceFormat: format, cues: project.cues },
+    { folder: mediaFolder, index: mediaIndex, files },
+  );
   return {
     format,
     ...("sequence" in project ? { sequence: project.sequence } : { notes: project.notes }),
