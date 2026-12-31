@@ -21,7 +21,7 @@ export const MAX_REQUEST_BYTES = 4_000_000;
 async function call(api: SocietyApi, path: string, body?: string): Promise<Record<string, unknown>> {
   if (!api.apiKey.startsWith(SOCIETY_KEY_PREFIX)) throw new Error(`Expected a society key starting with "${SOCIETY_KEY_PREFIX}".`);
   const { response, json } = await callPalindrom(api, path, { body, timeoutMs: 300_000 });
-  if (!response.ok || !json) throw new Error(typeof json?.error === "string" ? json.error : `HTTP ${response.status}`);
+  if (!response.ok || !json || json.ok === false) throw new Error(typeof json?.error === "string" ? json.error : `HTTP ${response.status}`);
   return json;
 }
 

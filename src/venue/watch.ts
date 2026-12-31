@@ -1,9 +1,11 @@
 import { readdirSync, statSync, watch } from "node:fs";
 import { basename, join } from "node:path";
 import { submitVenueConcerts, type SubmitVenueConcertsResponse } from "../client.js";
+import { localIsoDate } from "../safety/text.js";
 import { parseBoxOfficeReportFile, type ParsedVenueReport } from "./report.js";
 
 const REPORT_EXT = /\.(csv|tsv|txt|xlsx)$/i;
+const MAX_SUBMIT_BATCH = 200;
 
 export type WatchFileOutcome =
   | {
@@ -32,6 +34,8 @@ export type WatchVenueOptions = {
   onOutcome?: (outcome: WatchFileOutcome) => void;
   /** Wait before trying a failed file again (default: one minute). */
   retryMs?: number;
+  /** Periodic folder re-scan interval for network drives where fs.watch events do not arrive (default: one minute). */
+  pollMs?: number;
 };
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -43,7 +47,7 @@ export async function processVenueReportFile(
   options: Omit<WatchVenueOptions, "directory" | "onOutcome">,
 ): Promise<WatchFileOutcome> {
   const file = basename(filePath);
-  const today = options.today ?? new Date().toISOString().slice(0, 10);
+  const today = options.today ?? localIsoDate();
   let parsed: ReturnType<typeof parseBoxOfficeReportFile>;
   try {
     parsed = parseBoxOfficeReportFile(filePath, {
@@ -76,22 +80,28 @@ export async function processVenueReportFile(
     return { file, status: "error", error: "Missing PALINDROM_API_KEY for --submit." };
   }
 
-  let submitted: Awaited<ReturnType<typeof submitVenueConcerts>>;
-  try {
-    submitted = await submitVenueConcerts(parsed.report.concerts, {
-      apiKey: options.apiKey,
-      apiUrl: options.apiUrl,
-      fetchImpl: options.fetchImpl,
-    });
-  } catch (error) {
-    return { file, status: "error", error: errorText(error), retry: true };
+  const aggregate: SubmitVenueConcertsResponse = { ok: true, added: 0, skippedExisting: 0, skippedUpcoming: 0 };
+  for (let i = 0; i < parsed.report.concerts.length; i += MAX_SUBMIT_BATCH) {
+    const batch = parsed.report.concerts.slice(i, i + MAX_SUBMIT_BATCH);
+    let submitted: Awaited<ReturnType<typeof submitVenueConcerts>>;
+    try {
+      submitted = await submitVenueConcerts(batch, {
+        apiKey: options.apiKey,
+        apiUrl: options.apiUrl,
+        fetchImpl: options.fetchImpl,
+      });
+    } catch (error) {
+      return { file, status: "error", error: errorText(error), retry: true };
+    }
+    if (!submitted.ok) {
+      return { file, status: "error", error: `HTTP ${submitted.status}: ${submitted.error}`, retry: isTemporary(submitted.status) };
+    }
+    aggregate.added += submitted.data.added;
+    aggregate.skippedExisting += submitted.data.skippedExisting;
+    aggregate.skippedUpcoming += submitted.data.skippedUpcoming;
   }
 
-  if (!submitted.ok) {
-    return { file, status: "error", error: `HTTP ${submitted.status}: ${submitted.error}`, retry: isTemporary(submitted.status) };
-  }
-
-  return { file, status: "submitted", report: parsed.report, submission: submitted.data };
+  return { file, status: "submitted", report: parsed.report, submission: aggregate };
 }
 
 /** Scans all eligible report files currently in `directory` once and returns their outcomes. */
@@ -146,27 +156,52 @@ export function startVenueFolderWatch(options: WatchVenueOptions): { close(): vo
         void processVenueReportFile(fullPath, options).then((outcome) => {
           options.onOutcome?.(outcome);
           if (closed || outcome.status !== "error" || !outcome.retry) return;
-          processedFingerprints.delete(name);
-          // A newer version of the file is already waiting for its turn.
-          if (!timers.has(name)) handleCandidate(name, options.retryMs ?? 60_000);
+          // Only clear if a newer version of the file has not already superseded this fingerprint.
+          if (processedFingerprints.get(name) === fingerprint) {
+            processedFingerprints.delete(name);
+            if (!timers.has(name)) handleCandidate(name, options.retryMs ?? 60_000);
+          }
         });
       }, delayMs),
     );
   };
 
+  const scanDirectory = () => {
+    if (closed) return;
+    try {
+      for (const name of readdirSync(options.directory)) {
+        if (!timers.has(name)) handleCandidate(name);
+      }
+    } catch (error) {
+      if (!closed) options.onOutcome?.({ file: options.directory, status: "error", error: errorText(error), retry: true });
+    }
+  };
+
   // Process existing files on startup
-  for (const name of readdirSync(options.directory)) {
-    handleCandidate(name);
+  scanDirectory();
+
+  let watcher: ReturnType<typeof watch> | null = null;
+  try {
+    watcher = watch(options.directory, (_eventType, filename) => {
+      if (typeof filename === "string") handleCandidate(filename);
+      else scanDirectory();
+    });
+    watcher.on("error", (error) => {
+      if (!closed) options.onOutcome?.({ file: options.directory, status: "error", error: errorText(error), retry: true });
+    });
+  } catch (error) {
+    // Some network filesystems do not support fs.watch: periodic polling below still picks up files.
+    options.onOutcome?.({ file: options.directory, status: "error", error: errorText(error), retry: true });
   }
 
-  const watcher = watch(options.directory, (_eventType, filename) => {
-    if (typeof filename === "string") handleCandidate(filename);
-  });
+  const pollMs = options.pollMs ?? 60_000;
+  const pollTimer = pollMs > 0 ? setInterval(scanDirectory, pollMs) : null;
 
   return {
     close() {
       closed = true;
-      watcher.close();
+      watcher?.close();
+      if (pollTimer) clearInterval(pollTimer);
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
     },

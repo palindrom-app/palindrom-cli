@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { readInputFile } from "../safety/files.js";
-import { parseXlsxTable } from "../venue/xlsx.js";
+import { decodeText } from "../safety/text.js";
+import { parseXlsxMatrix } from "../venue/xlsx.js";
 
 /*
  * Splits a society's distribution file on the society's own machine. Only the lines of the members it confirmed leave it:
@@ -12,15 +13,6 @@ export type Table = { headers: string[]; rows: string[][] };
 /** Same rule as the server: spaces and case never tell two members apart, zeros can. */
 export function normalizeMemberNumber(value: string): string {
   return value.replace(/\s+/g, "").toUpperCase();
-}
-
-/** Older tools still export in the Windows encoding. */
-function decodeText(buffer: Buffer): string {
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(buffer);
-  } catch {
-    return new TextDecoder("windows-1252").decode(buffer);
-  }
 }
 
 function parseRecords(text: string, delimiter: string): string[][] {
@@ -71,9 +63,23 @@ function parseRecords(text: string, delimiter: string): string[][] {
 export function parseDelimited(content: string): Table {
   const text = content.replace(/^\uFEFF/, "");
   if (text.trim() === "") return { headers: [], rows: [] };
-  const firstLine = text.split(/\r?\n/).find((line) => line.trim() !== "")!;
-  // Counted outside quotes only: a column can be named "Titre, version".
-  const unquoted = firstLine.split('"').filter((_, index) => index % 2 === 0).join("");
+  const headerStart = text.replace(/^(?:[ \t]*\r?\n)+/, "");
+  // Scan the first logical header record outside quotes so quoted commas or newlines inside a column name don't skew detection.
+  let unquoted = "";
+  let inQuotes = false;
+  for (let i = 0; i < headerStart.length; i += 1) {
+    const ch = headerStart[i]!;
+    if (inQuotes) {
+      if (ch === '"' && headerStart[i + 1] === '"') i += 1;
+      else if (ch === '"') inQuotes = false;
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === "\n" || ch === "\r") {
+      break;
+    } else {
+      unquoted += ch;
+    }
+  }
   const count = (delimiter: string) => unquoted.split(delimiter).length;
   const delimiter = [";", "\t", ","].reduce((best, candidate) => (count(candidate) > count(best) ? candidate : best));
   const [header = [], ...rows] = parseRecords(text, delimiter);
@@ -86,14 +92,18 @@ export function parseDelimited(content: string): Table {
   if (wider >= 0 && (rows.length === 1 || rows.some((row) => row.length !== rows[wider]!.length))) {
     throw new Error(`Data line ${wider + 1} has more cells than the header.`);
   }
+  // A truncated line (fewer cells than header, e.g. broken newline in a cell) can also drop fields or mix records.
+  const shorter = rows.findIndex((row) => row.length < headers.length);
+  if (shorter >= 0) throw new Error(`Data line ${shorter + 1} has fewer cells than the header.`);
   return { headers, rows: rows.map((row) => headers.map((_, index) => (row[index] ?? "").trim())) };
 }
 
 export function readTable(path: string): Table {
   const buffer = readInputFile(path);
   if (/\.xlsx$/i.test(path)) {
-    const { headers, rows } = parseXlsxTable(buffer);
-    return { headers, rows: rows.map((row) => headers.map((header) => row[header] ?? "")) };
+    const table = parseXlsxMatrix(buffer);
+    if (table.headers.length === 0) throw new Error("Empty file.");
+    return table;
   }
   const table = parseDelimited(decodeText(buffer));
   if (table.headers.length === 0) throw new Error("Empty file.");

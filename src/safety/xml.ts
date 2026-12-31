@@ -1,8 +1,8 @@
 export type XmlElement = { attrs: string; body: string; selfClosing: boolean };
 
 /**
- * Yields every `<tag …>` element in order, without its nested elements of the same name. Moves forward only, so its time
- * grows with the size of the file, never with its square. `<tag/>` is one empty element: it never swallows the next one.
+ * Yields every top-level `<tag …>` element in order, preserving nested elements of the same name inside `body`.
+ * Moves forward only, so its time grows linearly with file size. `<tag/>` is one empty element: it never swallows the next one.
  */
 export function* xmlElements(xml: string, tag: string): Generator<XmlElement> {
   const open = `<${tag}`;
@@ -24,8 +24,30 @@ export function* xmlElements(xml: string, tag: string): Generator<XmlElement> {
       position = tagEnd + 1;
       continue;
     }
-    const bodyEnd = xml.indexOf(close, tagEnd + 1);
-    if (bodyEnd < 0) throw new Error(`Damaged file: a <${tag}> element never ends.`);
+    // Track nesting depth in a single forward pass so nested `<tag>` elements don't truncate `body`.
+    let depth = 1;
+    let cursor = tagEnd + 1;
+    let bodyEnd = -1;
+    while (depth > 0) {
+      const nextClose = xml.indexOf(close, cursor);
+      if (nextClose < 0) throw new Error(`Damaged file: a <${tag}> element never ends.`);
+      const nextOpen = xml.indexOf(open, cursor);
+      if (nextOpen >= 0 && nextOpen < nextClose) {
+        const innerNameEnd = nextOpen + open.length;
+        if (!/[\s/>]/.test(xml[innerNameEnd] ?? "")) {
+          cursor = innerNameEnd;
+          continue;
+        }
+        const innerTagEnd = xml.indexOf(">", innerNameEnd);
+        if (innerTagEnd < 0) throw new Error(`Damaged file: a <${tag}> tag never ends.`);
+        if (xml[innerTagEnd - 1] !== "/") depth += 1;
+        cursor = innerTagEnd + 1;
+      } else {
+        depth -= 1;
+        if (depth === 0) bodyEnd = nextClose;
+        cursor = nextClose + close.length;
+      }
+    }
     yield { attrs: xml.slice(nameEnd, tagEnd), body: xml.slice(tagEnd + 1, bodyEnd), selfClosing: false };
     position = bodyEnd + close.length;
   }

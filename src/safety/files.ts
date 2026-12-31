@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -6,10 +6,36 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 export const MAX_INPUT_BYTES = 100 * 1024 * 1024;
 
 export function readInputFile(path: string): Buffer {
-  if (statSync(path).size > MAX_INPUT_BYTES) {
-    throw new Error(`File too large (limit: ${MAX_INPUT_BYTES / 1024 / 1024} MB).`);
+  // Check before openSync so a FIFO / named pipe never blocks, then re-verify on the open fd against TOCTOU.
+  if (!statSync(path).isFile()) {
+    throw new Error("Input path must be a regular file.");
   }
-  return readFileSync(path);
+  const fd = openSync(path, "r");
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      throw new Error("Input path must be a regular file.");
+    }
+    if (st.size > MAX_INPUT_BYTES) {
+      throw new Error(`File too large (limit: ${MAX_INPUT_BYTES / 1024 / 1024} MB).`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(Math.max(st.size, 1), 64 * 1024);
+    const scratch = Buffer.alloc(chunkSize);
+    for (;;) {
+      const n = readSync(fd, scratch, 0, scratch.length, null);
+      if (n === 0) break;
+      total += n;
+      if (total > MAX_INPUT_BYTES) {
+        throw new Error(`File too large (limit: ${MAX_INPUT_BYTES / 1024 / 1024} MB).`);
+      }
+      chunks.push(Buffer.from(scratch.subarray(0, n)));
+    }
+    return chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**

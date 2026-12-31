@@ -109,7 +109,7 @@ export function parsePremiereProject(
       }
       const number = `A${time(head, "Index") + 1}`;
       const name = text(head, "Name");
-      const track = outerTrack ?? (name ? `${number} ${name}` : number);
+      const track = name ? `${number} ${name}` : (outerTrack ?? number);
       for (const item of items.map((id) => object(id, "AudioClipTrackItem")).filter(Boolean)) {
         clips += 1;
         if (clips > MAX_CLIPS) throw new Error("This project is too large to read.");
@@ -131,18 +131,34 @@ export function parsePremiereProject(
           into.nested.add(nestedId);
           if (depth >= MAX_NESTING) continue;
           const inPoint = time(clip, "InPoint");
-          const speed = Math.abs(Number(text(clip, "PlaybackSpeed") ?? 1)) || 1;
-          collect(
-            nestedId,
-            into,
-            {
-              from: inPoint + (from - start) * speed,
-              to: inPoint + (to - start) * speed,
-              toRoot: (t) => window.toRoot(start + (t - inPoint) / speed),
-            },
-            depth + 1,
-            track,
-          );
+          const rawSpeed = Number(text(clip, "PlaybackSpeed") ?? 1);
+          const speed = Number.isFinite(rawSpeed) && rawSpeed !== 0 ? Math.abs(rawSpeed) : 1;
+          if (rawSpeed < 0) {
+            const outPoint = time(clip, "OutPoint") || inPoint + (time(item, "End") - start) * speed;
+            collect(
+              nestedId,
+              into,
+              {
+                from: Math.max(0, outPoint - (to - start) * speed),
+                to: Math.max(0, outPoint - (from - start) * speed),
+                toRoot: (t) => window.toRoot(start + (outPoint - t) / speed),
+              },
+              depth + 1,
+              track,
+            );
+          } else {
+            collect(
+              nestedId,
+              into,
+              {
+                from: inPoint + (from - start) * speed,
+                to: inPoint + (to - start) * speed,
+                toRoot: (t) => window.toRoot(start + (t - inPoint) / speed),
+              },
+              depth + 1,
+              track,
+            );
+          }
           continue;
         }
 
@@ -152,33 +168,42 @@ export function parsePremiereProject(
         const filePath = text(media, "FilePath");
         const file = filePath?.split(/[\\/]/).pop() || text(media, "Title") || text(subClip, "Name") || "";
         const otherSound = !isMusic && (category !== null || /<VideoStream\b/.test(media));
-        if (!media || otherSound || !file || isIgnorableClip(file) || (options.trackFilter && !options.trackFilter.test(track))) {
+        const trackMatches = !options.trackFilter || options.trackFilter.test(track) || (outerTrack !== null && outerTrack !== track && options.trackFilter.test(outerTrack));
+        if (!media || otherSound || !file || isIgnorableClip(file) || !trackMatches) {
           into.skipped += 1;
           continue;
         }
-        into.pieces.push({ filePath, relativePath: text(media, "RelativePath"), name: file, track, start: window.toRoot(from), end: window.toRoot(to) });
+        const a = window.toRoot(from);
+        const b = window.toRoot(to);
+        into.pieces.push({ filePath, relativePath: text(media, "RelativePath"), name: file, track, start: Math.min(a, b), end: Math.max(a, b) });
       }
     }
   };
 
-  const sequences = [...xml.matchAll(/<Sequence ObjectU?ID="([^"]+)"/g)].map((match) => {
+  const sequenceMeta = [...xml.matchAll(/<Sequence ObjectU?ID="([^"]+)"/g)].map((match) => {
     const id = match[1]!;
-    const into: Collected = { pieces: [], skipped: 0, nested: new Set() };
-    collect(id, into, { from: 0, to: Infinity, toRoot: (t) => t }, 0, null);
-    return { id, name: text(object(id), "Name") ?? "", ...into };
+    return { id, name: text(object(id), "Name") ?? "" };
   });
+
+  const collectSequence = (meta: { id: string; name: string }) => {
+    const into: Collected = { pieces: [], skipped: 0, nested: new Set() };
+    collect(meta.id, into, { from: 0, to: Infinity, toRoot: (t) => t }, 0, null);
+    return { ...meta, ...into };
+  };
 
   let chosen;
   if (options.sequence) {
     const wanted = options.sequence.trim().toLowerCase();
-    const matching = sequences.filter((sequence) => sequence.name.toLowerCase() === wanted);
-    if (matching.length !== 1) throw new SequenceChoiceError(sequences.map((sequence) => sequence.name), options.sequence);
-    chosen = matching[0]!;
+    const matching = sequenceMeta.filter((sequence) => sequence.name.toLowerCase() === wanted);
+    if (matching.length !== 1) throw new SequenceChoiceError(sequenceMeta.map((sequence) => sequence.name), options.sequence);
+    chosen = collectSequence(matching[0]!);
   } else {
+    const sequences = sequenceMeta.map(collectSequence);
     const nested = new Set(sequences.flatMap((sequence) => [...sequence.nested]));
-    const candidates = sequences.filter((sequence) => !nested.has(sequence.id) && sequence.pieces.length > 0);
+    const topLevel = sequences.filter((sequence) => !nested.has(sequence.id));
+    const candidates = topLevel.filter((sequence) => sequence.pieces.length > 0);
     if (candidates.length > 1) throw new SequenceChoiceError(candidates.map((sequence) => sequence.name));
-    chosen = candidates[0] ?? sequences[0];
+    chosen = candidates[0] ?? topLevel[0] ?? sequences[0];
   }
   if (!chosen) return { sequence: null, cues: [], media: [], skipped: 0 };
 

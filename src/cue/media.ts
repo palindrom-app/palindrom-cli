@@ -29,7 +29,7 @@ function clipKeys(clipName: string): string[] {
   return [...new Set([name, stem(name), withoutChannel(stem(name)), region, stem(region)])];
 }
 
-function indexFolder(folder: string): Map<string, string[]> {
+export function indexMediaFolder(folder: string): Map<string, string[]> {
   if (!statSync(folder).isDirectory()) throw new Error(`Not a folder: ${folder}`);
   const index = new Map<string, string[]>();
   const pending = [folder];
@@ -80,9 +80,9 @@ function mergeTags(all: readonly MusicTags[]): MusicTags | null {
  */
 export function addMediaTags(
   document: CueSheetDocument,
-  { folder, files }: { folder?: string; files?: readonly (string | null)[] },
+  { folder, files, index: existingIndex }: { folder?: string; files?: readonly (string | null)[]; index?: Map<string, string[]> },
 ): { document: CueSheetDocument; stats: MediaStats } {
-  const index = folder ? indexFolder(folder) : new Map<string, string[]>();
+  const index = existingIndex ?? (folder ? indexMediaFolder(folder) : new Map<string, string[]>());
   const cache = new Map<string, MusicTags>();
   const tagsOf = (path: string) => {
     const known = cache.get(path) ?? readMusicTags(path);

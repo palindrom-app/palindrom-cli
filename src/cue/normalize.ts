@@ -2,6 +2,8 @@ import type { CueUsageType } from "../types.js";
 
 export function normalizeText(value: string): string {
   return value
+    .replace(/[œŒ]/g, "oe")
+    .replace(/[æÆ]/g, "ae")
     .normalize("NFD")
     .replace(/\p{Diacritic}/gu, "")
     .toLowerCase()
@@ -32,19 +34,33 @@ export function parseIsoDate(raw: string | null | undefined): string | null {
   return iso;
 }
 
-/** Converts SMPTE timecode `HH:MM:SS:FF` (or `HH:MM:SS;FF` drop-frame) to fractional seconds at `fps`. */
+/** Converts SMPTE timecode `HH:MM:SS:FF` (or `HH:MM:SS;FF` drop-frame, or `HH:MM:SS.fff`) to fractional seconds at `fps`. */
 export function smpteToSeconds(tc: string, fps = 24): number | null {
-  const match = /^(\d{1,2}):(\d{1,2}):(\d{1,2})[:;.](\d{1,3})$/.exec(tc.trim());
+  const match = /^(\d{1,2}):(\d{1,2}):(\d{1,2})([:;.])(\d{1,3})$/.exec(tc.trim());
   if (!match) return null;
   const hours = Number(match[1]);
   const minutes = Number(match[2]);
   const seconds = Number(match[3]);
-  const sub = Number(match[4]);
+  const sep = match[4]!;
+  const subText = match[5]!;
+  const sub = Number(subText);
   if (minutes >= 60 || seconds >= 60) return null;
-  // Support milliseconds (3 digits after dot) or frames (1-2 digits after : or ;)
-  const isMillis = tc.includes(".") && match[4]!.length === 3;
-  const fraction = isMillis ? sub / 1000 : sub / Math.max(1, fps);
-  return hours * 3600 + minutes * 60 + seconds + fraction;
+  if (sep === ".") {
+    // Support 1-3 fractional digits (`.5`, `.50`, `.500`).
+    return hours * 3600 + minutes * 60 + seconds + sub / 10 ** subText.length;
+  }
+  if (sep === ";") {
+    // SMPTE drop-frame (29.97 / 59.94): 2 (or 4) frame numbers dropped per minute except every 10th minute.
+    const nominal = fps > 45 ? 60 : 30;
+    const dropPerMin = nominal === 60 ? 4 : 2;
+    const totalMinutes = hours * 60 + minutes;
+    const dropped = dropPerMin * (totalMinutes - Math.floor(totalMinutes / 10));
+    const totalFrames = (hours * 3600 + minutes * 60 + seconds) * nominal + sub - dropped;
+    const exactRate = nominal === 60 ? 60_000 / 1001 : 30_000 / 1001;
+    return totalFrames / exactRate;
+  }
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 24;
+  return hours * 3600 + minutes * 60 + seconds + sub / Math.max(1, safeFps);
 }
 
 /** Parses duration strings (`MM:SS`, `HH:MM:SS`, `HH:MM:SS:FF`, `1m30s`, `45`, `45s`, `1080/24s`) into whole seconds. */
@@ -59,13 +75,14 @@ export function parseCueDurationSeconds(value: string | null | undefined, fps = 
     const num = Number(rational[1]);
     const den = Number(rational[2]);
     if (!Number.isFinite(num) || !Number.isFinite(den) || den <= 0) return null;
+    if (num === 0) return 0;
     return Math.max(1, Math.round(num / den));
   }
 
   // SMPTE timecode HH:MM:SS:FF or HH:MM:SS;FF or HH:MM:SS.mmm
   const smpte = smpteToSeconds(trimmed, fps);
   if (smpte !== null) {
-    return Math.round(smpte);
+    return smpte > 0 ? Math.max(1, Math.round(smpte)) : 0;
   }
 
   // HH:MM:SS
@@ -175,7 +192,7 @@ export function normalizeCueUsageType(raw: string | null | undefined): CueUsageT
   const norm = normalizeText(raw.replace(/[-/_().]/g, " "));
   if (!norm) return "background_instrumental";
 
-  const exact = EXACT_USAGE_MAP[norm];
+  const exact = Object.hasOwn(EXACT_USAGE_MAP, norm) ? EXACT_USAGE_MAP[norm] : undefined;
   if (exact) return exact;
 
   if (norm.includes("main title") || norm.includes("opening") || norm.includes("ouverture") || norm.includes("generique debut")) {
@@ -211,7 +228,7 @@ export function cleanClipTitle(rawClipName: string): string {
   // No real clip name is longer, and the cleanup below slows down on very long ones.
   let s = rawClipName.trim().slice(0, 500);
   // Strip audio/video file extensions + Pro Tools region suffixes like `.wav-01`, `.L`, `.R`, `.new.01`
-  s = s.replace(/\.(?:wav|aif|aiff|mp3|m4a|flac|mov|mp4|mxf)(?:[-._]\d+)?$/i, "");
+  s = s.replace(/\.(?:wav|bwf|aif|aiff|aifc|mp3|m4a|flac|mov|mp4|mxf)(?:[-._]\d+)?$/i, "");
   s = s.replace(/(?:[-._](?:new|copy|fade|xfade|st|lr|l|r|\d{2}))+$/i, "");
   // Strip leading cue codes like `M01_`, `1M2 - `, `CUE03_`
   s = s.replace(/^(?:cue\s*\d+|\d*m\d+[a-z]?|mx\d+)\s*[-_:\s]+/i, "");

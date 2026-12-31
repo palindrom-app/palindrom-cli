@@ -1,11 +1,11 @@
 import { resolveCredentials, submitCueSheet, submitVenueConcerts } from "../client.js";
 import { extractCueFile } from "../cue/file.js";
-import type { SupportedCueFormat } from "../cue/parsers.js";
-import { formatCueDuration } from "../cue/normalize.js";
+import { SUPPORTED_CUE_FORMATS, type SupportedCueFormat } from "../cue/parsers.js";
+import { formatCueDuration, parseIsoDate } from "../cue/normalize.js";
 import { buildSocanCueSheetCsv, validateCueSheet } from "../cue/validate.js";
 import { writeAssistantCsv } from "../safety/files.js";
 import { createTrackFilter } from "../safety/filter.js";
-import { printable } from "../safety/text.js";
+import { localIsoDate, printable } from "../safety/text.js";
 import { cueSheetDocumentSchema, type PalindromProfile, venueConcertsDocumentSchema } from "../types.js";
 import { parseBoxOfficeReportFile } from "../venue/report.js";
 import { VERSION } from "../version.js";
@@ -37,6 +37,9 @@ export type McpToolDef = {
   annotations: { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };
 };
 
+const MCP_CUE_INPUT_EXT = /\.(?:prproj|pt[xfs]|txt|edl|fcpxml|xml|csv|tsv)$/i;
+const MCP_VENUE_INPUT_EXT = /\.(?:csv|tsv|txt|xlsx)$/i;
+
 const LOCAL_READ = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const LOCAL_WRITE = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const SENDS_DATA = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
@@ -54,6 +57,7 @@ const PRODUCER_TOOLS: readonly McpToolDef[] = [
         format: { type: "string", enum: ["auto", "protools", "edl", "fcpxml", "csv"] },
         fps: { type: "number", description: "Frame rate for SMPTE timecode duration math (default: 24)." },
         sequence: { type: "string", description: "Premiere Pro only: name of the sequence to read, when the project holds several. Ask the user, never guess." },
+        mediaFolder: { type: "string", description: "Optional local folder holding the project's music files to read embedded tags (never uploaded)." },
         trackRegex: { type: "string", description: "Optional regex to keep only specific tracks (e.g. 'MX|Music')." },
         productionTitle: { type: "string" },
         episodeTitle: { type: "string" },
@@ -203,16 +207,39 @@ export async function callMcpTool(
   if (name === "palindrom_cue_extract") {
     const filePath = typeof args.filePath === "string" ? args.filePath : "";
     if (!filePath) return { isError: true, data: { error: "filePath is required." } };
+    if (!MCP_CUE_INPUT_EXT.test(filePath)) {
+      return {
+        isError: true,
+        data: { error: "Unsupported file extension for cue extraction. Expected .prproj, .ptx, .txt, .edl, .fcpxml, .xml, .csv, or .tsv." },
+      };
+    }
+    let fps: number | undefined;
+    if (args.fps !== undefined) {
+      if (typeof args.fps !== "number" || !Number.isFinite(args.fps) || args.fps <= 0) {
+        return { isError: true, data: { error: "fps must be a positive number." } };
+      }
+      fps = args.fps;
+    }
+    let airDate: string | null = null;
+    if (typeof args.airDate === "string" && args.airDate.trim()) {
+      airDate = parseIsoDate(args.airDate);
+      if (!airDate) return { isError: true, data: { error: `Invalid airDate "${args.airDate}". Expected YYYY-MM-DD.` } };
+    }
+    const format = args.format === undefined ? "auto" : args.format;
+    if (typeof format !== "string" || !SUPPORTED_CUE_FORMATS.includes(format as SupportedCueFormat)) {
+      return { isError: true, data: { error: `Invalid format "${String(format)}". Expected: ${SUPPORTED_CUE_FORMATS.join(", ")}.` } };
+    }
     const trackFilter = typeof args.trackRegex === "string" && args.trackRegex.trim() ? createTrackFilter(args.trackRegex) : null;
     const result = extractCueFile(filePath, {
-      format: (args.format as SupportedCueFormat | undefined) ?? "auto",
+      format: format as SupportedCueFormat,
       sequence: typeof args.sequence === "string" && args.sequence.trim() ? args.sequence : undefined,
-      fps: typeof args.fps === "number" ? args.fps : 24,
+      mediaFolder: typeof args.mediaFolder === "string" && args.mediaFolder.trim() ? args.mediaFolder : undefined,
+      fps,
       trackFilter,
       productionTitle: typeof args.productionTitle === "string" ? args.productionTitle : undefined,
       episodeTitle: typeof args.episodeTitle === "string" ? args.episodeTitle : null,
       broadcaster: typeof args.broadcaster === "string" ? args.broadcaster : null,
-      airDate: typeof args.airDate === "string" ? args.airDate : null,
+      airDate,
     });
     return { data: result };
   }
@@ -237,7 +264,7 @@ export async function callMcpTool(
     const lang = args.lang === "en" ? "en" : "fr";
     const csv = buildSocanCueSheetCsv(parsed.data, lang);
     if (typeof args.outputPath === "string" && args.outputPath.trim()) {
-      const writtenTo = writeAssistantCsv(args.outputPath, csv);
+      const writtenTo = writeAssistantCsv(args.outputPath, `\ufeff${csv}\r\n`);
       return { data: { writtenTo, cueCount: parsed.data.cues.length, warnings: validation.warnings } };
     }
     return { data: { csv, cueCount: parsed.data.cues.length, warnings: validation.warnings } };
@@ -247,6 +274,10 @@ export async function callMcpTool(
     const parsed = cueSheetDocumentSchema.safeParse(args.document);
     if (!parsed.success) {
       return { isError: true, data: { error: "Invalid cue sheet document schema.", issues: parsed.error.issues } };
+    }
+    const validation = validateCueSheet(parsed.data);
+    if (!validation.valid) {
+      return { isError: true, data: { error: "Cue sheet has blocking validation errors.", validation } };
     }
     const creds = resolveCredentials(options);
     if (!creds.apiKey) {
@@ -270,7 +301,15 @@ export async function callMcpTool(
   if (name === "palindrom_venue_parse_report") {
     const filePath = typeof args.filePath === "string" ? args.filePath : "";
     if (!filePath) return { isError: true, data: { error: "filePath is required." } };
-    const today = typeof args.today === "string" ? args.today : new Date().toISOString().slice(0, 10);
+    if (!MCP_VENUE_INPUT_EXT.test(filePath)) {
+      return { isError: true, data: { error: "Unsupported file extension for box-office report. Expected .csv, .tsv, .txt, or .xlsx." } };
+    }
+    let today = localIsoDate();
+    if (args.today !== undefined) {
+      const parsedToday = typeof args.today === "string" ? parseIsoDate(args.today) : null;
+      if (!parsedToday) return { isError: true, data: { error: `Invalid today date "${String(args.today)}". Expected YYYY-MM-DD.` } };
+      today = parsedToday;
+    }
     const res = parseBoxOfficeReportFile(filePath, {
       today,
       taxesIncluded: Boolean(args.taxesIncluded),
@@ -291,9 +330,14 @@ export async function callMcpTool(
     const refusal = await askPerson(options, [
       `Send these ${parsed.data.concerts.length} concerts to ${creds.apiUrl}?`,
       ...preview(
-        parsed.data.concerts.map(
-          (concert) => `${concert.performedOn} ${concert.artist}: ${concert.isFree ? "free" : `$${concert.amountBeforeTaxes ?? "unknown"} before taxes`}`,
-        ),
+        parsed.data.concerts.map((concert) => {
+          const amount = concert.isFree
+            ? concert.amountBeforeTaxes
+              ? `free (amountBeforeTaxes: $${concert.amountBeforeTaxes})`
+              : "free"
+            : `$${concert.amountBeforeTaxes ?? "unknown"} before taxes`;
+          return `${concert.performedOn} ${concert.artist}: ${amount}`;
+        }),
       ),
     ]);
     if (refusal) return refusal;
@@ -320,18 +364,22 @@ export async function handleJsonRpcMessage(
   const id = msg.id ?? null;
   const method = typeof msg.method === "string" ? msg.method : "";
 
-  // Notifications carry no `id` and expect no response.
-  if (msg.id === undefined && method.startsWith("notifications/")) {
+  // Notifications carry no `id` and expect no response (JSON-RPC 2.0).
+  if (msg.id === undefined && method) {
     return null;
   }
 
   if (method === "initialize") {
     const wanted = (msg.params as { protocolVersion?: unknown } | undefined)?.protocolVersion;
+    const protocolVersion =
+      typeof wanted === "string"
+        ? (PROTOCOL_VERSIONS.findLast((version) => version <= wanted) ?? PROTOCOL_VERSIONS[0])
+        : PROTOCOL_VERSIONS[0];
     return {
       jsonrpc: "2.0",
       id,
       result: {
-        protocolVersion: PROTOCOL_VERSIONS.findLast((version) => version <= String(wanted)) ?? PROTOCOL_VERSIONS[0],
+        protocolVersion,
         capabilities: { tools: {} },
         serverInfo: SERVER_INFO,
       },

@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline/promises";
+import { parseIsoDate } from "../cue/normalize.js";
 
 /*
  * Annual music licences of a bar or club, from a few answers: there is no file to read. Declared and paid by January 31.
@@ -31,8 +32,8 @@ const QUESTIONS: { key: keyof BarAnswers; flag: string; min: number; max: number
   },
   {
     key: "danceCapacity", flag: "dance-capacity", min: 0, max: 100_000, integer: true,
-    fr: "Danse avec un DJ ou de la musique enregistrée : quelle est votre capacité légale ? (0 si on ne danse pas)",
-    en: "Dancing to a DJ or recorded music: what is your legal capacity? (0 if there is no dancing)",
+    fr: "Danse avec un DJ ou de la musique enregistrée : quelle est la capacité légale de la salle où l'on danse ? (0 si on ne danse pas)",
+    en: "Dancing to a DJ or recorded music: what is the legal capacity of the room where dancing takes place? (0 if there is no dancing)",
   },
   {
     key: "karaokeDays", flag: "karaoke-days", min: 0, max: 7, integer: true,
@@ -78,6 +79,9 @@ export function readBarFlags(flags: Record<string, string | boolean>): BarAnswer
   }
   if ((answers.danceCapacity > 0 || answers.area > 0) && (answers.openDays === 0 || answers.months === 0)) {
     throw new Error("--dance-capacity and --area also need --open-days and --months.");
+  }
+  if (answers.openDays > 0 && answers.karaokeDays > answers.openDays) {
+    throw new Error("--karaoke-days cannot exceed --open-days.");
   }
   return answers;
 }
@@ -143,8 +147,10 @@ const NOTICES = {
 } as const;
 
 function nextJanuary31(today: string): string {
-  const year = Number(today.slice(0, 4));
-  return `${today.slice(5) <= "01-31" ? year : year + 1}-01-31`;
+  const valid = parseIsoDate(today);
+  if (!valid) throw new Error(`Invalid --today date "${today}". Expected YYYY-MM-DD.`);
+  const year = Number(valid.slice(0, 4));
+  return `${valid.slice(5) <= "01-31" ? year : year + 1}-01-31`;
 }
 
 export function quoteBar(answers: BarAnswers, options: { today: string; lang: BarLang }): BarReport {

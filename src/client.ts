@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { callPalindrom } from "./safety/request.js";
@@ -35,12 +35,14 @@ export function readLocalConfig(): LocalConfig {
 export function writeLocalConfig(config: LocalConfig): string {
   const path = configPath();
   mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  writeFileSync(path, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
   try {
-    chmodSync(path, 0o600);
+    chmodSync(tmp, 0o600);
   } catch {
     // Ignore on platforms where chmod is unsupported.
   }
+  renameSync(tmp, path);
   return path;
 }
 
@@ -120,7 +122,7 @@ export async function submitCueSheet(
   };
 
   const { response, json } = await callPalindrom(options, "/api/producers/cue-sheets", { body: JSON.stringify(payload) });
-  if (!response.ok || !json) {
+  if (!response.ok || !json || json.ok === false) {
     return {
       ok: false,
       status: response.status,
@@ -160,7 +162,7 @@ export async function submitVenueConcerts(
   };
 
   const { response, json } = await callPalindrom(options, "/api/venues/ticketing", { body: JSON.stringify(payload) });
-  if (!response.ok || !json) {
+  if (!response.ok || !json || json.ok === false) {
     return {
       ok: false,
       status: response.status,

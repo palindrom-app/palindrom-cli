@@ -1,6 +1,6 @@
 {
   "name": "@palindrom-app/cli",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local-first CLI & MCP server for AV cue sheets (Premiere Pro, Pro Tools, EDL, FCPXML, DaVinci Resolve, Reaper), venue box-office reports & bar/sports licences, and collective society statements — Palindrom",
   "license": "MIT",
   "type": "module",
@@ -25,15 +25,13 @@
     "dev": "tsx src/cli.ts",
     "prepublishOnly": "pnpm run typecheck && pnpm test && pnpm run build"
   },
-  "dependencies": {
-    "zod": "^4.3.6"
-  },
   "devDependencies": {
     "@types/node": "^22.19.0",
     "esbuild": "^0.25.12",
     "tsx": "^4.21.0",
     "typescript": "^5.9.3",
-    "vitest": "^4.1.0"
+    "vitest": "^4.1.0",
+    "zod": "^4.3.6"
   },
   "publishConfig": {
     "access": "public"

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import type { MediaStats } from "./media.js";
+import { indexMediaFolder, type MediaStats } from "./media.js";
 import { extractCueFile, type ExtractFileOptions } from "./file.js";
 import { buildSocanCueSheetCsv } from "./validate.js";
 
@@ -44,8 +44,18 @@ function readState(path: string): State {
 }
 
 function write(path: string, content: string): void {
-  writeFileSync(`${path}.tmp`, content, "utf8");
-  renameSync(`${path}.tmp`, path);
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, content, "utf8");
+  renameSync(tmp, path);
+}
+
+function canonicalDir(path: string): string {
+  const resolved = resolve(path);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
 }
 
 function editFiles(directory: string, outDirectory: string): string[] {
@@ -75,7 +85,31 @@ function editFiles(directory: string, outDirectory: string): string[] {
   return found.sort();
 }
 
-const isProTools = (path: string) => /SESSION NAME:/.test(readFileSync(path).toString("utf8", 0, 2000));
+function isProTools(path: string): boolean {
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, "r");
+    const head = Buffer.alloc(2000);
+    const bytes = readSync(fd, head, 0, head.length, 0);
+    return /SESSION NAME:|TRACK LISTING|CLIP NAME\s+START TIME/i.test(head.subarray(0, bytes).toString("utf8"));
+  } finally {
+    if (fd !== null) closeSync(fd);
+  }
+}
+
+/** Maps each relative edit path to a unique output filename stem, disambiguating `a/b` vs `a - b` only on collision. */
+function outputNames(files: readonly string[], directory: string): Map<string, string> {
+  const counts = new Map<string, number>();
+  const flat = files.map((path) => {
+    const file = relative(directory, path);
+    const stem = file.split(sep).join(" - ");
+    counts.set(stem, (counts.get(stem) ?? 0) + 1);
+    return { file, stem };
+  });
+  return new Map(
+    flat.map(({ file, stem }) => [file, (counts.get(stem) ?? 0) > 1 ? `${stem} (${sha(file).slice(0, 6)})` : stem]),
+  );
+}
 
 /**
  * One pass over the folder: prepares a cue sheet for every edit that is new or changed. Never writes among the editor's
@@ -83,14 +117,16 @@ const isProTools = (path: string) => /SESSION NAME:/.test(readFileSync(path).toS
  */
 export function scanCueFolder(options: CueWatchOptions, onOutcome?: (outcome: CueWatchOutcome) => void): CueWatchOutcome[] {
   const { directory: rawDirectory, outDirectory: rawOut, lang, ...extract } = options;
-  const directory = resolve(rawDirectory);
-  const outDirectory = resolve(rawOut);
+  const directory = canonicalDir(rawDirectory);
+  const outDirectory = canonicalDir(rawOut);
   if (directory === outDirectory) throw new Error("--out must be another folder than the watched one.");
   const files = editFiles(directory, outDirectory);
+  const stems = outputNames(files, directory);
   mkdirSync(outDirectory, { recursive: true });
   const statePath = join(outDirectory, STATE_FILE);
   const state = readState(statePath);
   const outcomes: CueWatchOutcome[] = [];
+  let sharedMediaIndex: Map<string, string[]> | undefined;
 
   for (const path of files) {
     const file = relative(directory, path);
@@ -103,14 +139,16 @@ export function scanCueFolder(options: CueWatchOptions, onOutcome?: (outcome: Cu
       if (previous?.fingerprint === fingerprint) continue;
       if (/\.txt$/i.test(path) && !isProTools(path)) continue;
 
-      const result = extractCueFile(path, { ...extract, mediaFolder: extract.mediaFolder ?? directory });
+      extract.trackFilter?.reset?.();
+      sharedMediaIndex ??= indexMediaFolder(extract.mediaFolder ?? directory);
+      const result = extractCueFile(path, { ...extract, mediaIndex: sharedMediaIndex });
       if (result.document.cues.length === 0) {
         state[file] = { ...previous, fingerprint };
         outcome = { file, status: "no_music" };
       } else {
         const json = `${JSON.stringify(result.document, null, 2)}\n`;
         const csv = `\ufeff${buildSocanCueSheetCsv(result.document, lang)}\r\n`;
-        const base = join(outDirectory, file.split(sep).join(" - "));
+        const base = join(outDirectory, stems.get(file)!);
         const untouched = (target: string, known?: string) => !existsSync(target) || sha(readFileSync(target)) === known;
         const free = untouched(`${base}.json`, previous?.json) && untouched(`${base}.csv`, previous?.csv);
         const target = free ? base : `${base}.new`;
