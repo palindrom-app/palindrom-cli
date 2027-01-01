@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
+import { writeFileAtomic } from "../safety/files.js";
 import { indexMediaFolder, type MediaStats } from "./media.js";
 import { extractCueFile, type ExtractFileOptions } from "./file.js";
 import { buildSocanCueSheetCsv } from "./validate.js";
@@ -44,9 +45,7 @@ function readState(path: string): State {
 }
 
 function write(path: string, content: string): void {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, content, "utf8");
-  renameSync(tmp, path);
+  writeFileAtomic(path, content);
 }
 
 function canonicalDir(path: string): string {
@@ -140,7 +139,9 @@ export function scanCueFolder(options: CueWatchOptions, onOutcome?: (outcome: Cu
       if (/\.txt$/i.test(path) && !isProTools(path)) continue;
 
       extract.trackFilter?.reset?.();
-      sharedMediaIndex ??= indexMediaFolder(extract.mediaFolder ?? directory);
+      sharedMediaIndex ??= extract.mediaFolder
+        ? indexMediaFolder(extract.mediaFolder)
+        : indexMediaFolder(directory, { ignoreDirs: IGNORED_FOLDER, excludePaths: new Set([outDirectory]) });
       const result = extractCueFile(path, { ...extract, mediaIndex: sharedMediaIndex });
       if (result.document.cues.length === 0) {
         state[file] = { ...previous, fingerprint };

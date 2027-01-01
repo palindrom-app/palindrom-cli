@@ -17,7 +17,7 @@ export function createTrackFilter(pattern: string): TrackFilter {
   return {
     reset() {
       left = MAX_TOTAL_MS;
-      if (known.size > MAX_CACHED_TRACKS) known.clear();
+      if (known.size >= MAX_CACHED_TRACKS) known.clear();
     },
     test(track) {
       const seen = known.get(track);

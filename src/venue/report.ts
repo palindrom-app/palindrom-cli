@@ -136,7 +136,10 @@ function dayOrder(dates: readonly string[]): DayOrder | null {
   for (const value of dates) {
     const match = SLASHED.exec(value);
     if (!match) continue;
-    const found = Number(match[1]) > 12 ? "day_first" : Number(match[2]) > 12 ? "month_first" : null;
+    const first = Number(match[1]);
+    const second = Number(match[2]);
+    if (first > 12 && second > 12) continue;
+    const found = first > 12 ? "day_first" : second > 12 ? "month_first" : null;
     if (found && order && found !== order) return null;
     order ??= found;
   }
@@ -156,8 +159,11 @@ function parseDay(day: string, order: DayOrder | null): string | null {
     if (normalizedIso) return normalizedIso;
   }
   const match = SLASHED.exec(day);
-  if (!match || !order) return null;
+  if (!match) return null;
   const [, first, second, year] = match;
+  if (!order) {
+    return Number(first) === Number(second) ? parseIsoDate(`${year}-${first}-${second}`) : null;
+  }
   return parseIsoDate(order === "day_first" ? `${year}-${second}-${first}` : `${year}-${first}-${second}`);
 }
 
@@ -195,7 +201,7 @@ function parseDecimal(raw: string | undefined): number | null {
       ? cleaned.replace(/\./g, "").replace(",", ".")
       : cleaned.replace(/,/g, "");
   } else if (hasComma) {
-    if (/^-?\d{1,3}(?:,\d{3})+$/.test(cleaned)) {
+    if (/^-?[1-9]\d{0,2}(?:,\d{3})+$/.test(cleaned)) {
       normalized = cleaned.replace(/,/g, "");
     } else if (/^-?\d+,\d+$/.test(cleaned)) {
       normalized = cleaned.replace(",", ".");
@@ -268,7 +274,7 @@ export function parseBoxOfficeReportTable(
       skippedRows += 1;
       continue;
     }
-    const startTime = parseTime(timeColumn ? row[timeColumn] : dated.time);
+    const startTime = parseTime((timeColumn && row[timeColumn]?.trim()) || dated.time);
     const key = `${performedOn}|${startTime}|${artistKey}`;
     const entry = byConcert.get(key) ?? { artist, performedOn, startTime, cents: 0 };
     entry.cents += Math.round(amount * 100);
@@ -285,7 +291,7 @@ export function parseBoxOfficeReportTable(
     .sort((a, b) => a.performedOn.localeCompare(b.performedOn) || a.startTime.localeCompare(b.startTime));
 
   if (past.some((c) => c.cents < 0)) {
-    return { ok: false, error: "No valid non-negative concert receipts found in report." };
+    return { ok: false, error: "Report contains a past concert with negative net receipts. Check refunds before submitting." };
   }
 
   // Never strip taxes a second time when the column already declares pre-tax amounts.
@@ -362,13 +368,14 @@ export function parseBoxOfficeReportFile(
   filePath: string,
   options: { today: string; taxesIncluded?: boolean; associationMember?: boolean },
 ): { ok: true; report: ParsedVenueReport } | { ok: false; error: string } {
+  const content = readInputFile(filePath);
   if (/\.xlsx$/i.test(filePath)) {
     try {
-      const table = parseXlsxTable(readInputFile(filePath));
+      const table = parseXlsxTable(content);
       return parseBoxOfficeReportTable(table, options);
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : "Invalid .xlsx file." };
     }
   }
-  return parseBoxOfficeReportCsv(decodeText(readInputFile(filePath)), options);
+  return parseBoxOfficeReportCsv(decodeText(content), options);
 }

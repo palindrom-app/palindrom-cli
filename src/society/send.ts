@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { configPath } from "../client.js";
+import { writeFileAtomic } from "../safety/files.js";
 import { listMembers, sendPart, type SendResult, type SocietyApi, type SocietyMember } from "./client.js";
 import { trustedMembers } from "./trust.js";
 import { readTable, splitByMember, type SplitReport } from "./split.js";
@@ -39,15 +40,7 @@ function readWatchState(path: string): Record<string, string> {
 function writeWatchState(path: string, state: Record<string, string>): void {
   const entries = Object.entries(state);
   const pruned = entries.length > MAX_STATE_ENTRIES ? Object.fromEntries(entries.slice(-MAX_STATE_ENTRIES)) : state;
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(pruned, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch {
-    // Ignore on platforms where chmod is unsupported.
-  }
-  renameSync(tmp, path);
+  writeFileAtomic(path, `${JSON.stringify(pruned, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 });
 }
 
 function canonicalDir(path: string): string {

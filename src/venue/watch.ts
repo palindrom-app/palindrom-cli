@@ -94,7 +94,8 @@ export async function processVenueReportFile(
       return { file, status: "error", error: errorText(error), retry: true };
     }
     if (!submitted.ok) {
-      return { file, status: "error", error: `HTTP ${submitted.status}: ${submitted.error}`, retry: isTemporary(submitted.status) };
+      const message = submitted.error.startsWith("HTTP ") ? submitted.error : `HTTP ${submitted.status}: ${submitted.error}`;
+      return { file, status: "error", error: message, retry: isTemporary(submitted.status) };
     }
     aggregate.added += submitted.data.added;
     aggregate.skippedExisting += submitted.data.skippedExisting;
@@ -154,8 +155,9 @@ export function startVenueFolderWatch(options: WatchVenueOptions): { close(): vo
         if (processedFingerprints.get(name) === fingerprint) return;
         processedFingerprints.set(name, fingerprint);
         void processVenueReportFile(fullPath, options).then((outcome) => {
+          if (closed) return;
           options.onOutcome?.(outcome);
-          if (closed || outcome.status !== "error" || !outcome.retry) return;
+          if (outcome.status !== "error" || !outcome.retry) return;
           // Only clear if a newer version of the file has not already superseded this fingerprint.
           if (processedFingerprints.get(name) === fingerprint) {
             processedFingerprints.delete(name);

@@ -47,7 +47,7 @@ function locate(media: PremiereMedia, projectPath: string): string | null {
 export function extractCueFile(path: string, options: ExtractFileOptions = {}): ExtractFileResult {
   const { mediaFolder, mediaIndex, sequence, ...rest } = options;
   const content = readInputFile(path);
-  const fallbackTitle = basename(path).replace(/\.[^.]+$/, "");
+  const fallbackTitle = basename(path).replace(/\.[^.]+$/, "").slice(0, 200);
   const isSession = PRO_TOOLS_SESSION.test(path);
   if (!isSession && !PREMIERE_PROJECT.test(path)) {
     const result = extractCueSheet(decodeText(content), { ...rest, filename: basename(path) });

@@ -121,7 +121,7 @@ describe("API key profile detection & role-scoped MCP isolation", () => {
       result: { tools: Array<{ name: string }> };
     };
     const venueNames = venueList.result.tools.map((t) => t.name);
-    expect(venueNames).toEqual(["palindrom_venue_parse_report", "palindrom_venue_submit"]);
+    expect(venueNames).toEqual(["palindrom_venue_parse_report", "palindrom_venue_bar", "palindrom_venue_submit"]);
 
     // Cross-profile tool call is blocked.
     const cross = (await handleJsonRpcMessage("venue", {

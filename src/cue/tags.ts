@@ -190,9 +190,17 @@ type Atom = { type: string; body: Buffer };
 function atoms(buffer: Buffer): Atom[] {
   const out: Atom[] = [];
   for (let at = 0; at + 8 <= buffer.length; ) {
-    const size = buffer.readUInt32BE(at);
-    if (size < 8) break;
-    out.push({ type: buffer.toString("latin1", at + 4, at + 8), body: buffer.subarray(at + 8, at + size) });
+    let size = buffer.readUInt32BE(at);
+    let headerSize = 8;
+    if (size === 1) {
+      if (at + 16 > buffer.length) break;
+      size = Number(buffer.readBigUInt64BE(at + 8));
+      headerSize = 16;
+    } else if (size === 0) {
+      size = buffer.length - at;
+    }
+    if (size < headerSize || at + size > buffer.length) break;
+    out.push({ type: buffer.toString("latin1", at + 4, at + 8), body: buffer.subarray(at + headerSize, at + size) });
     at += size;
   }
   return out;

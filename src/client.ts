@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { writeFileAtomic } from "./safety/files.js";
 import { callPalindrom } from "./safety/request.js";
 import type { CueSheetDocument, PalindromProfile, VenueConcertItem } from "./types.js";
 
@@ -34,15 +35,7 @@ export function readLocalConfig(): LocalConfig {
 
 export function writeLocalConfig(config: LocalConfig): string {
   const path = configPath();
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(tmp, 0o600);
-  } catch {
-    // Ignore on platforms where chmod is unsupported.
-  }
-  renameSync(tmp, path);
+  writeFileAtomic(path, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 });
   return path;
 }
 

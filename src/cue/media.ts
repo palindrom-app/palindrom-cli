@@ -19,17 +19,20 @@ export type MediaStats = {
 // macOS and Windows do not write accents the same way in file names.
 const key = (name: string) => name.normalize("NFC").trim().toLowerCase();
 const stem = (name: string) => key(name).replace(AUDIO_EXTENSION, "");
-/** Split stereo files: `Theme.L.wav` and `Theme.R.wav`. */
-const withoutChannel = (name: string) => name.replace(/\.[lr]$/, "");
+/** Split stereo/surround/multi-mono files: `Theme.L.wav`, `Theme.R.wav`, `Theme.A1.wav`. */
+const withoutChannel = (name: string) => name.replace(/\.(?:l|r|c|ls|rs|lfe|a\d+)$/, "");
 
 /** Names under which a clip's file may be found, surest first. Pro Tools adds `-01` or `.L` to the file's name. */
 function clipKeys(clipName: string): string[] {
   const name = key(clipName);
   const region = withoutChannel(name.replace(/-\d{2,3}$/, ""));
-  return [...new Set([name, stem(name), withoutChannel(stem(name)), region, stem(region)])];
+  return [...new Set([name, stem(name), withoutChannel(stem(name)), region, stem(region), withoutChannel(stem(region))])];
 }
 
-export function indexMediaFolder(folder: string): Map<string, string[]> {
+export function indexMediaFolder(
+  folder: string,
+  options: { ignoreDirs?: RegExp; excludePaths?: ReadonlySet<string> } = {},
+): Map<string, string[]> {
   if (!statSync(folder).isDirectory()) throw new Error(`Not a folder: ${folder}`);
   const index = new Map<string, string[]>();
   const pending = [folder];
@@ -49,7 +52,9 @@ export function indexMediaFolder(folder: string): Map<string, string[]> {
       if (entry.name.startsWith(".")) continue;
       const path = join(current, entry.name);
       // Links are neither files nor directories here: they are not followed.
-      if (entry.isDirectory()) pending.push(path);
+      if (entry.isDirectory()) {
+        if (!options.ignoreDirs?.test(entry.name) && !options.excludePaths?.has(path)) pending.push(path);
+      }
       if (!entry.isFile() || !AUDIO_EXTENSION.test(entry.name)) continue;
       for (const name of new Set([key(entry.name), stem(entry.name), withoutChannel(stem(entry.name))])) {
         const same = index.get(name);

@@ -65,7 +65,7 @@ export function parseArgs(argv: readonly string[]): ParsedArgs {
       } else {
         const key = arg.slice(2);
         const next = argv[i + 1];
-        if (!BOOLEAN_FLAGS.has(key) && next && !next.startsWith("-")) {
+        if (!BOOLEAN_FLAGS.has(key) && next !== undefined && !next.startsWith("-")) {
           flags[key] = next;
           i += 1;
         } else {
@@ -88,8 +88,31 @@ function strFlag(flags: Record<string, string | boolean>, key: string): string |
   return typeof v === "string" ? v : undefined;
 }
 
+function requireStrFlag(flags: Record<string, string | boolean>, key: string, asJson: boolean): string | undefined {
+  if (flags[key] === undefined) return undefined;
+  const v = strFlag(flags, key);
+  if (v === undefined) fail(`Missing value for --${key}.`, asJson);
+  return v;
+}
+
 function boolFlag(flags: Record<string, string | boolean>, key: string): boolean {
   return flags[key] === true || flags[key] === "true";
+}
+
+function rejectUnknownFlags(flags: Record<string, string | boolean>, allowed: readonly string[], asJson: boolean): void {
+  const unknown = Object.keys(flags).find((flag) => !allowed.includes(flag));
+  if (unknown) fail(`Unknown option --${unknown}.`, asJson);
+}
+
+function validLangFlag(flags: Record<string, string | boolean>, fallback: "fr" | "en", asJson: boolean): "fr" | "en" {
+  const raw = requireStrFlag(flags, "lang", asJson);
+  if (raw === undefined) return fallback;
+  if (raw !== "fr" && raw !== "en") fail(`Invalid --lang "${raw}". Expected "fr" or "en".`, asJson);
+  return raw;
+}
+
+function formatHttpError(status: number, error: string): string {
+  return error.startsWith("HTTP ") ? error : `HTTP ${status}: ${error}`;
 }
 
 function readJsonFile(path: string, asJson: boolean): unknown {
@@ -122,12 +145,13 @@ function validIsoDateFlag(flags: Record<string, string | boolean>, key: string, 
 function cueExtractOptions(flags: Record<string, string | boolean>, asJson: boolean): ExtractFileOptions {
   let fps: number | undefined;
   if (flags.fps !== undefined) {
-    fps = Number(strFlag(flags, "fps"));
+    fps = Number(requireStrFlag(flags, "fps", asJson));
     if (!Number.isFinite(fps) || fps <= 0) fail("Invalid --fps value.", asJson);
   }
-  if (flags.media !== undefined && !strFlag(flags, "media")) fail("Missing folder after --media.", asJson);
+  const mediaFolder = requireStrFlag(flags, "media", asJson);
+  if (flags.media !== undefined && !mediaFolder) fail("Missing folder after --media.", asJson);
   const airDate = validIsoDateFlag(flags, "air-date", asJson);
-  const trackPattern = strFlag(flags, "track");
+  const trackPattern = requireStrFlag(flags, "track", asJson);
   let trackFilter = null;
   if (trackPattern) {
     try {
@@ -136,7 +160,7 @@ function cueExtractOptions(flags: Record<string, string | boolean>, asJson: bool
       fail(error instanceof Error ? error.message : String(error), asJson);
     }
   }
-  const rawFormat = strFlag(flags, "format");
+  const rawFormat = requireStrFlag(flags, "format", asJson);
   if (flags.format !== undefined && (!rawFormat || !SUPPORTED_CUE_FORMATS.includes(rawFormat as SupportedCueFormat))) {
     fail(`Invalid --format "${String(rawFormat ?? "")}". Expected: ${SUPPORTED_CUE_FORMATS.join(", ")}.`, asJson);
   }
@@ -144,12 +168,12 @@ function cueExtractOptions(flags: Record<string, string | boolean>, asJson: bool
     format: (rawFormat as SupportedCueFormat | undefined) ?? "auto",
     fps,
     trackFilter,
-    productionTitle: strFlag(flags, "title"),
-    episodeTitle: strFlag(flags, "episode") ?? null,
-    broadcaster: strFlag(flags, "broadcaster") ?? null,
+    productionTitle: requireStrFlag(flags, "title", asJson),
+    episodeTitle: requireStrFlag(flags, "episode", asJson) ?? null,
+    broadcaster: requireStrFlag(flags, "broadcaster", asJson) ?? null,
     airDate,
-    mediaFolder: strFlag(flags, "media"),
-    sequence: strFlag(flags, "sequence"),
+    mediaFolder,
+    sequence: requireStrFlag(flags, "sequence", asJson),
   };
 }
 
@@ -230,9 +254,10 @@ export async function runCli(argv: readonly string[]): Promise<void> {
   const [domain, action, target, ...others] = positionals;
 
   if (domain === "mcp") {
-    const rawProfile = strFlag(flags, "profile");
+    rejectUnknownFlags(flags, ["profile", "json"], asJson);
+    const rawProfile = requireStrFlag(flags, "profile", asJson);
     let profile: PalindromProfile | undefined;
-    if (rawProfile) {
+    if (rawProfile !== undefined) {
       if (!PALINDROM_PROFILES.includes(rawProfile as PalindromProfile)) {
         fail(`Invalid --profile "${rawProfile}". Expected "producer" or "venue".`, asJson);
       }
@@ -244,7 +269,8 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
   if (domain === "auth") {
     if (action === "login") {
-      const visible = strFlag(flags, "key");
+      rejectUnknownFlags(flags, ["key", "api-url", "json"], asJson);
+      const visible = requireStrFlag(flags, "key", asJson);
       if (visible) process.stderr.write("Warning: --key stays in your shell history. Next time, run `palindrom auth login` alone.\n");
       let apiKey: string;
       try {
@@ -255,13 +281,18 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       if (!apiKey) fail("Missing API key: palindrom_producer_..., palindrom_venue_... or palindrom_society_...", asJson);
       const detected = keyOwner(apiKey);
       if (!detected) fail("Key must start with palindrom_producer_, palindrom_venue_ or palindrom_society_.", asJson);
-      const apiUrl = strFlag(flags, "api-url") ?? DEFAULT_API_URL;
+      const apiUrl = requireStrFlag(flags, "api-url", asJson) ?? DEFAULT_API_URL;
       try {
         assertSecureUrl(apiUrl);
       } catch (error) {
         fail(error instanceof Error ? error.message : String(error), asJson);
       }
-      const savedAt = writeLocalConfig({ apiKey, apiUrl });
+      let savedAt: string;
+      try {
+        savedAt = writeLocalConfig({ apiKey, apiUrl });
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error), asJson);
+      }
       if (asJson) {
         printJson({ ok: true, profile: detected, apiUrl, configPath: savedAt });
       } else {
@@ -270,7 +301,13 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       return;
     }
     if (action === "logout") {
-      const removed = clearLocalConfig();
+      rejectUnknownFlags(flags, ["json"], asJson);
+      let removed: boolean;
+      try {
+        removed = clearLocalConfig();
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error), asJson);
+      }
       if (asJson) {
         printJson({ ok: true, removed });
       } else {
@@ -279,6 +316,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       return;
     }
     if (action === "status" || !action) {
+      rejectUnknownFlags(flags, ["json"], asJson);
       const creds = resolveCredentials();
       const profile = keyOwner(creds.apiKey);
       const status = {
@@ -312,6 +350,11 @@ export async function runCli(argv: readonly string[]): Promise<void> {
 
   if (domain === "cue") {
     if (action === "extract") {
+      rejectUnknownFlags(
+        flags,
+        ["format", "fps", "track", "title", "episode", "broadcaster", "air-date", "sequence", "media", "out", "json"],
+        asJson,
+      );
       if (!target) fail("Missing input file path (Premiere Pro .prproj, Pro Tools .ptx or .txt, .edl, .fcpxml, or .csv).", asJson);
       const options = cueExtractOptions(flags, asJson);
       let result: ExtractFileResult;
@@ -322,7 +365,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       }
       const media = result.media;
 
-      const outPath = strFlag(flags, "out");
+      const outPath = requireStrFlag(flags, "out", asJson);
       if (outPath) {
         writeOutFile(outPath, `${JSON.stringify(result.document, null, 2)}\n`, asJson);
       }
@@ -341,17 +384,25 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         for (const text of result.notes ?? []) process.stdout.write(`${printable(text)}\n`);
       } else {
         printJson(result.document);
+        for (const text of result.notes ?? []) process.stderr.write(`Note: ${printable(text)}\n`);
       }
       return;
     }
 
     if (action === "watch") {
+      rejectUnknownFlags(
+        flags,
+        ["format", "fps", "track", "title", "episode", "broadcaster", "air-date", "sequence", "media", "out", "once", "interval", "lang", "json"],
+        asJson,
+      );
       if (!target) fail("Missing folder path to watch for edits.", asJson);
-      const outDirectory = strFlag(flags, "out");
+      const outDirectory = requireStrFlag(flags, "out", asJson);
       if (!outDirectory) fail("Missing --out <folder>: the cue sheets are written there, never among the editor's files.", asJson);
-      const intervalSeconds = Number(strFlag(flags, "interval") ?? 60);
+      const rawInterval = requireStrFlag(flags, "interval", asJson);
+      const intervalSeconds = Number(rawInterval ?? 60);
       if (!Number.isFinite(intervalSeconds) || intervalSeconds < 5) fail("Invalid --interval: 5 seconds or more.", asJson);
-      const options = { ...cueExtractOptions(flags, asJson), directory: target, outDirectory, lang: strFlag(flags, "lang") === "en" ? ("en" as const) : ("fr" as const) };
+      const lang = validLangFlag(flags, "fr", asJson);
+      const options = { ...cueExtractOptions(flags, asJson), directory: target, outDirectory, lang };
 
       const log = (outcome: CueWatchOutcome) => {
         if (asJson) {
@@ -391,6 +442,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
 
     if (action === "validate") {
+      rejectUnknownFlags(flags, ["json"], asJson);
       if (!target) fail("Missing cue sheet JSON file path.", asJson);
       const raw = readJsonFile(target, asJson);
       const parsed = cueSheetDocumentSchema.safeParse(raw);
@@ -414,6 +466,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
 
     if (action === "export") {
+      rejectUnknownFlags(flags, ["lang", "out", "json"], asJson);
       if (!target) fail("Missing cue sheet JSON file path.", asJson);
       const raw = readJsonFile(target, asJson);
       const parsed = cueSheetDocumentSchema.safeParse(raw);
@@ -422,9 +475,9 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       if (!validation.valid) {
         fail(`Cannot export invalid cue sheet: ${validation.errors.map((e) => e.code).join(", ")}`, asJson, 2);
       }
-      const lang = strFlag(flags, "lang") === "en" ? "en" : "fr";
+      const lang = validLangFlag(flags, "fr", asJson);
       const csv = buildSocanCueSheetCsv(parsed.data, lang);
-      const outPath = strFlag(flags, "out");
+      const outPath = requireStrFlag(flags, "out", asJson);
       if (outPath) {
         writeOutFile(outPath, `\ufeff${csv}\r\n`, asJson);
         if (asJson) {
@@ -439,6 +492,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
 
     if (action === "submit") {
+      rejectUnknownFlags(flags, ["key", "api-url", "json"], asJson);
       if (!target) fail("Missing cue sheet JSON file path.", asJson);
       const raw = readJsonFile(target, asJson);
       const parsed = cueSheetDocumentSchema.safeParse(raw);
@@ -447,12 +501,17 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       if (!validation.valid) {
         fail(`Cannot submit invalid cue sheet: ${validation.errors.map((e) => e.code).join(", ")}`, asJson, 2);
       }
-      const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
+      const creds = resolveCredentials({ apiKey: requireStrFlag(flags, "key", asJson), apiUrl: requireStrFlag(flags, "api-url", asJson) });
       if (!creds.apiKey) {
         fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login`.", asJson);
       }
-      const res = await submitCueSheet(parsed.data, { apiKey: creds.apiKey, apiUrl: creds.apiUrl });
-      if (!res.ok) fail(`HTTP ${res.status}: ${res.error}`, asJson);
+      let res: Awaited<ReturnType<typeof submitCueSheet>>;
+      try {
+        res = await submitCueSheet(parsed.data, { apiKey: creds.apiKey, apiUrl: creds.apiUrl });
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error), asJson);
+      }
+      if (!res.ok) fail(formatHttpError(res.status, res.error), asJson);
       if (asJson) {
         printJson(res.data);
       } else {
@@ -470,7 +529,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     const unknown = Object.keys(flags).find((flag) => ![...BAR_FLAGS, "lang", "today", "out", "json"].includes(flag));
     // A misspelled option would leave a licence out of the total.
     if (unknown) fail(`Unknown option --${unknown}. Expected: ${BAR_FLAGS.map((flag) => `--${flag}`).join(", ")}.`, asJson);
-    const lang = strFlag(flags, "lang") === "fr" ? "fr" : "en";
+    const lang = validLangFlag(flags, "en", asJson);
     const answered = BAR_FLAGS.some((flag) => flag in flags);
     if (!answered && !process.stdin.isTTY) {
       fail(`No terminal to ask questions in. Give the answers: ${BAR_FLAGS.map((flag) => `--${flag}`).join(", ")}.`, asJson);
@@ -483,7 +542,7 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
     const today = validIsoDateFlag(flags, "today", asJson) ?? localIsoDate();
     const report = quoteBar(answers, { today, lang });
-    const outPath = strFlag(flags, "out");
+    const outPath = requireStrFlag(flags, "out", asJson);
     if (outPath) writeOutFile(outPath, `${JSON.stringify(report, null, 2)}\n`, asJson);
     if (asJson) {
       printJson({ ...report, writtenTo: outPath ?? null });
@@ -500,19 +559,25 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       fail("Sports events are only estimated: use `palindrom venue parse --event sports`. Nothing is sent to Palindrom.", asJson);
     }
     if (action === "parse") {
+      rejectUnknownFlags(flags, ["taxes-included", "association-member", "today", "event", "out", "json"], asJson);
       if (!target) fail("Missing box-office CSV/TSV/XLSX file path.", asJson);
       if (event === "sports" && boolFlag(flags, "association-member")) {
         fail("--association-member is for concerts only.", asJson);
       }
       const today = validIsoDateFlag(flags, "today", asJson) ?? localIsoDate();
-      const res = parseBoxOfficeReportFile(target, {
-        today,
-        taxesIncluded: boolFlag(flags, "taxes-included"),
-        associationMember: boolFlag(flags, "association-member"),
-      });
+      let res: ReturnType<typeof parseBoxOfficeReportFile>;
+      try {
+        res = parseBoxOfficeReportFile(target, {
+          today,
+          taxesIncluded: boolFlag(flags, "taxes-included"),
+          associationMember: boolFlag(flags, "association-member"),
+        });
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error), asJson, 2);
+      }
       if (!res.ok) fail(res.error, asJson, 2);
       const report = event === "sports" ? toSportsReport(res.report) : res.report;
-      const outPath = strFlag(flags, "out");
+      const outPath = requireStrFlag(flags, "out", asJson);
       if (outPath) {
         writeOutFile(outPath, `${JSON.stringify(report, null, 2)}\n`, asJson);
       }
@@ -534,16 +599,22 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
 
     if (action === "submit") {
+      rejectUnknownFlags(flags, ["key", "api-url", "json"], asJson);
       if (!target) fail("Missing parsed venue concerts JSON file path.", asJson);
       const raw = readJsonFile(target, asJson);
       const parsed = venueConcertsDocumentSchema.safeParse(raw);
       if (!parsed.success) fail(`Invalid concerts JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
-      const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
+      const creds = resolveCredentials({ apiKey: requireStrFlag(flags, "key", asJson), apiUrl: requireStrFlag(flags, "api-url", asJson) });
       if (!creds.apiKey) {
         fail("Missing API key. Set PALINDROM_API_KEY or run `palindrom auth login`.", asJson);
       }
-      const res = await submitVenueConcerts(parsed.data.concerts, { apiKey: creds.apiKey, apiUrl: creds.apiUrl });
-      if (!res.ok) fail(`HTTP ${res.status}: ${res.error}`, asJson);
+      let res: Awaited<ReturnType<typeof submitVenueConcerts>>;
+      try {
+        res = await submitVenueConcerts(parsed.data.concerts, { apiKey: creds.apiKey, apiUrl: creds.apiUrl });
+      } catch (error) {
+        fail(error instanceof Error ? error.message : String(error), asJson);
+      }
+      if (!res.ok) fail(formatHttpError(res.status, res.error), asJson);
       if (asJson) {
         printJson(res.data);
       } else {
@@ -555,10 +626,15 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
 
     if (action === "watch") {
+      rejectUnknownFlags(
+        flags,
+        ["submit", "once", "interval", "taxes-included", "association-member", "today", "key", "api-url", "event", "json"],
+        asJson,
+      );
       if (!target) fail("Missing folder path to watch for box-office reports (.csv, .tsv, .xlsx).", asJson);
       const shouldSubmit = boolFlag(flags, "submit");
       const once = boolFlag(flags, "once");
-      const creds = resolveCredentials({ apiKey: strFlag(flags, "key"), apiUrl: strFlag(flags, "api-url") });
+      const creds = resolveCredentials({ apiKey: requireStrFlag(flags, "key", asJson), apiUrl: requireStrFlag(flags, "api-url", asJson) });
       if (shouldSubmit && !creds.apiKey) {
         fail("Missing API key for --submit. Set PALINDROM_API_KEY or run `palindrom auth login`.", asJson);
       }
@@ -589,7 +665,8 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         }
       };
 
-      const intervalSeconds = Number(strFlag(flags, "interval") ?? 60);
+      const rawInterval = requireStrFlag(flags, "interval", asJson);
+      const intervalSeconds = Number(rawInterval ?? 60);
       if (!Number.isFinite(intervalSeconds) || intervalSeconds < 5) fail("Invalid --interval: 5 seconds or more.", asJson);
 
       const watchOpts = {
@@ -605,7 +682,12 @@ export async function runCli(argv: readonly string[]): Promise<void> {
       };
 
       if (once) {
-        const outcomes = await scanVenueFolderOnce(watchOpts);
+        let outcomes: WatchFileOutcome[];
+        try {
+          outcomes = await scanVenueFolderOnce(watchOpts);
+        } catch (error) {
+          fail(error instanceof Error ? error.message : String(error), asJson);
+        }
         if (asJson) {
           printJson({ directory: target, outcomes });
         } else {

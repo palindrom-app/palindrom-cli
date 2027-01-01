@@ -1,7 +1,7 @@
 import type { TrackFilter } from "../safety/filter.js";
 import { xmlElements } from "../safety/xml.js";
 import type { CueItem, CueSheetDocument } from "../types.js";
-import { cleanClipTitle, normalizeCueUsageType, normalizeIswc, normalizeText, parseCueDurationSeconds, smpteToSeconds } from "./normalize.js";
+import { cleanClipTitle, normalizeCueUsageType, normalizeIswc, normalizeText, parseCueDurationSeconds, parseTimelinePositionSeconds, smpteToSeconds } from "./normalize.js";
 import { mergePieces } from "./pieces.js";
 
 export const SUPPORTED_CUE_FORMATS = ["auto", "protools", "edl", "fcpxml", "csv"] as const;
@@ -96,7 +96,7 @@ export function parseProToolsSessionText(
   let trackSilent = false;
   let inTrackTable = false;
   let colIndex = { channel: -1, event: -1, clip: -1, start: -1, end: -1, duration: -1, state: -1 };
-  let seenTrackEvents = new Set<string>();
+  let seenTrackEvents = new Map<string, Set<number>>();
   const cues: CueItem[] = [];
   let skipped = 0;
 
@@ -121,7 +121,7 @@ export function parseProToolsSessionText(
       currentTrack = trackMatch[1]!.trim();
       trackSilent = false;
       inTrackTable = false;
-      seenTrackEvents = new Set<string>();
+      seenTrackEvents = new Map<string, Set<number>>();
       colIndex = { channel: -1, event: -1, clip: -1, start: -1, end: -1, duration: -1, state: -1 };
       continue;
     }
@@ -180,16 +180,18 @@ export function parseProToolsSessionText(
     const tcOut = colIndex.end >= 0 ? cols[colIndex.end] || null : null;
     const rawDuration = colIndex.duration >= 0 ? cols[colIndex.duration] || null : null;
 
-    // Deduplicate stereo/multi-channel rows (CHANNEL 2, 3...) for the same clip/timecode on the same track.
+    // Deduplicate stereo/multi-channel rows (CHANNEL 1, 2, 3...) for the same clip/timecode on the same track, regardless of order.
     const channel = colIndex.channel >= 0 ? Number(cols[colIndex.channel]) : 1;
     const event = colIndex.event >= 0 ? cols[colIndex.event] ?? "" : "";
     const cleanedTitle = cleanClipTitle(rawClipName);
     if (event || tcIn || tcOut) {
       const eventKey = tcIn && tcOut ? `${tcIn}|${tcOut}|${cleanedTitle.toLowerCase()}` : `${event}|${tcIn ?? ""}|${tcOut ?? ""}`;
-      if (channel > 1 && seenTrackEvents.has(eventKey)) {
+      const channels = seenTrackEvents.get(eventKey);
+      if (channels && !channels.has(channel)) {
+        channels.add(channel);
         continue;
       }
-      seenTrackEvents.add(eventKey);
+      if (!channels) seenTrackEvents.set(eventKey, new Set([channel]));
     }
 
     const fps = options.fps ?? detectedFps ?? 24;
@@ -214,11 +216,11 @@ export function parseProToolsSessionText(
       composer: null,
       publisherName: null,
       usageType: inferUsageFromContext(currentTrack, rawClipName),
-      durationSeconds,
+      durationSeconds: Math.min(86_400, durationSeconds),
       declaredShare: null,
-      timecodeIn: tcIn,
-      timecodeOut: tcOut,
-      trackName: currentTrack,
+      timecodeIn: tcIn?.slice(0, 32) ?? null,
+      timecodeOut: tcOut?.slice(0, 32) ?? null,
+      trackName: currentTrack?.slice(0, 120) ?? null,
       rawClipName: rawClipName.slice(0, 260),
     });
   }
@@ -270,11 +272,11 @@ export function parseEdl(
         composer: null,
         publisherName: null,
         usageType: inferUsageFromContext(pending.track, rawName),
-        durationSeconds: pending.durationSeconds,
+        durationSeconds: Math.min(86_400, pending.durationSeconds),
         declaredShare: null,
-        timecodeIn: pending.recIn,
-        timecodeOut: pending.recOut,
-        trackName: pending.track,
+        timecodeIn: pending.recIn.slice(0, 32),
+        timecodeOut: pending.recOut.slice(0, 32),
+        trackName: pending.track.slice(0, 120),
         rawClipName: rawName.slice(0, 260),
       });
     }
@@ -345,11 +347,19 @@ function xmlAttr(tag: string, name: string): string | null {
 
 function decodeXmlEntities(str: string): string {
   return str
-    .replace(/&amp;/g, "&")
+    .replace(/&#x([0-9a-fA-F]+);/g, (whole, hex: string) => {
+      const point = parseInt(hex, 16);
+      return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : whole;
+    })
+    .replace(/&#(\d+);/g, (whole, dec: string) => {
+      const point = parseInt(dec, 10);
+      return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : whole;
+    })
     .replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">")
     .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, "&");
 }
 
 /** First `<name>` after the first `<sequence>` (Premiere). */
@@ -415,11 +425,11 @@ export function parseFcpxml(
         composer: null,
         publisherName: null,
         usageType: inferUsageFromContext(role, name),
-        durationSeconds,
+        durationSeconds: Math.min(86_400, durationSeconds),
         declaredShare: null,
-        timecodeIn: offsetRaw,
+        timecodeIn: offsetRaw?.slice(0, 32) ?? null,
         timecodeOut: null,
-        trackName: role,
+        trackName: role?.slice(0, 120) ?? null,
         rawClipName: name.slice(0, 260),
       });
     }
@@ -499,11 +509,11 @@ export function parseFcpxml(
         composer: null,
         publisherName: null,
         usageType: inferUsageFromContext(piece.trackName, piece.rawName),
-        durationSeconds,
+        durationSeconds: Math.min(86_400, durationSeconds),
         declaredShare: null,
         timecodeIn: null,
         timecodeOut: null,
-        trackName: piece.trackName,
+        trackName: piece.trackName.slice(0, 120),
         rawClipName: piece.rawName.slice(0, 260),
       });
     }
@@ -565,12 +575,13 @@ export function parseDelimitedTable(content: string): { headers: string[]; rows:
     } else if (ch === delimiter) {
       row.push(field.trim());
       field = "";
-    } else if (ch === "\n") {
+    } else if (ch === "\n" || ch === "\r") {
+      if (ch === "\r" && cleaned[i + 1] === "\n") i += 1;
       row.push(field.trim());
       if (row.some((cell) => cell.length > 0)) matrix.push(row);
       row = [];
       field = "";
-    } else if (ch !== "\r") {
+    } else {
       field += ch;
     }
   }
@@ -651,8 +662,8 @@ export function parseCueCsv(
     const tcOut = outCol ? r[outCol] || null : null;
     let durationSeconds = durationCol ? parseCueDurationSeconds(r[durationCol], options.fps) : null;
     if ((durationSeconds === null || durationSeconds <= 0) && tcIn && tcOut) {
-      const sIn = smpteToSeconds(tcIn, options.fps);
-      const sOut = smpteToSeconds(tcOut, options.fps);
+      const sIn = parseTimelinePositionSeconds(tcIn, options.fps);
+      const sOut = parseTimelinePositionSeconds(tcOut, options.fps);
       if (sIn !== null && sOut !== null && sOut > sIn) {
         durationSeconds = Math.max(1, Math.round(sOut - sIn));
       }
@@ -669,11 +680,11 @@ export function parseCueCsv(
       composer: composerCol && r[composerCol] ? r[composerCol]!.slice(0, 200) : null,
       publisherName: publisherCol && r[publisherCol] ? r[publisherCol]!.slice(0, 200) : null,
       usageType: usageCol && r[usageCol] ? normalizeCueUsageType(r[usageCol]) : inferUsageFromContext(track, rawTitle),
-      durationSeconds,
+      durationSeconds: Math.min(86_400, durationSeconds),
       declaredShare: null,
-      timecodeIn: tcIn,
-      timecodeOut: tcOut,
-      trackName: track,
+      timecodeIn: tcIn?.slice(0, 32) ?? null,
+      timecodeOut: tcOut?.slice(0, 32) ?? null,
+      trackName: track?.slice(0, 120) ?? null,
       rawClipName: rawTitle.slice(0, 260),
     });
   }
@@ -720,10 +731,10 @@ export function extractCueSheet(content: string, options: ExtractCueOptions = {}
   return {
     format,
     document: {
-      productionTitle: options.productionTitle?.trim() || detectedTitle || "",
-      episodeTitle: options.episodeTitle ?? null,
-      episodeNumber: options.episodeNumber ?? null,
-      broadcaster: options.broadcaster ?? null,
+      productionTitle: (options.productionTitle?.trim() || detectedTitle || "").slice(0, 200),
+      episodeTitle: options.episodeTitle?.trim().slice(0, 200) || null,
+      episodeNumber: options.episodeNumber?.trim().slice(0, 40) || null,
+      broadcaster: options.broadcaster?.trim().slice(0, 120) || null,
       airDate: options.airDate ?? null,
       territory: (options.territory ?? "CA").trim().toUpperCase().slice(0, 8) || "CA",
       socanSubmittedOn: null,

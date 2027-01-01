@@ -57,13 +57,14 @@ export const BAR_FLAGS: readonly string[] = QUESTIONS.map(({ flag }) => flag);
 /** "12 000,50 $", "12,000.50" or "12000". Null when it is not clearly a number. */
 export function readNumber(text: string): number | null {
   const compact = text.replace(/[\s$]/gu, "");
-  const plain = /^\d{1,3}(,\d{3})+(\.\d{1,2})?$/.test(compact) ? compact.replaceAll(",", "") : compact.replace(",", ".");
+  const plain = /^[1-9]\d{0,2}(,\d{3})+(\.\d{1,2})?$/.test(compact) ? compact.replaceAll(",", "") : compact.replace(",", ".");
   return /^\d+(\.\d{1,2})?$/.test(plain) ? Number(plain) : null;
 }
 
-function check(question: (typeof QUESTIONS)[number], text: string): number | null {
+function check(question: (typeof QUESTIONS)[number], text: string, maxOverride?: number): number | null {
   const value = readNumber(text);
-  if (value === null || value < question.min || value > question.max) return null;
+  const max = maxOverride ?? question.max;
+  if (value === null || value < question.min || value > max) return null;
   return question.integer && !Number.isInteger(value) ? null : value;
 }
 
@@ -92,10 +93,11 @@ export type Ask = (question: string) => Promise<string>;
 export async function askBarAnswers(lang: BarLang, ask: Ask): Promise<BarAnswers> {
   const answers = {} as BarAnswers;
   for (const question of QUESTIONS) {
-    let value = check(question, await ask(`${question[lang]} `));
+    const max = question.key === "karaokeDays" ? answers.openDays : question.max;
+    let value = check(question, await ask(`${question[lang]} `), max);
     while (value === null) {
-      const range = lang === "fr" ? `Un nombre de ${question.min} à ${question.max}, s’il vous plaît : ` : `A number from ${question.min} to ${question.max}, please: `;
-      value = check(question, await ask(range));
+      const range = lang === "fr" ? `Un nombre de ${question.min} à ${max}, s’il vous plaît : ` : `A number from ${question.min} to ${max}, please: `;
+      value = check(question, await ask(range), max);
     }
     answers[question.key] = value;
   }

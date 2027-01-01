@@ -1,6 +1,7 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { configPath } from "../client.js";
+import { writeFileAtomic } from "../safety/files.js";
 import { normalizeMemberNumber } from "./split.js";
 
 /*
@@ -32,17 +33,8 @@ function readTrusted(): TrustedMembers {
 }
 
 function writeTrusted(members: TrustedMembers): void {
-  const path = trustPath();
-  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
   // Replaced in one step: `watch` may be reading it.
-  const next = `${path}.${process.pid}.tmp`;
-  writeFileSync(next, `${JSON.stringify(members, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-  try {
-    chmodSync(next, 0o600);
-  } catch {
-    // Ignore on platforms where chmod is unsupported.
-  }
-  renameSync(next, path);
+  writeFileAtomic(trustPath(), `${JSON.stringify(members, null, 2)}\n`, { mode: 0o600, dirMode: 0o700 });
 }
 
 export function trustMember({ id, memberNumber }: Identity): void {

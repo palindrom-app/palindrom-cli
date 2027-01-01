@@ -149,6 +149,7 @@ function readSources(data: Buffer, tree: Block[]): Source[] {
 /** Where a clip starts in its file, and its length: numbers whose sizes are written before them. */
 function readRegion(data: Buffer, region: Block) {
   const name = label(data, region.at);
+  if (name.end + 5 > region.end) throw new ProToolsReadError("unexpected clip");
   const [, first, second, third] = data.subarray(name.end, name.end + 5);
   const sizes = [first! >> 4, second! & 15, second! >> 4, third! >> 4, third! & 15];
   if (sizes.some((size) => size > 8)) throw new ProToolsReadError("unexpected clip");
