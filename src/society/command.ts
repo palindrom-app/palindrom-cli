@@ -5,7 +5,15 @@ import { forgetMember, trustedMembers, trustMember } from "./trust.js";
 import { folderSender, processFile, type FileOutcome, type FolderOutcome } from "./send.js";
 
 type Flags = Record<string, string | boolean>;
-const text = (flags: Flags, key: string) => (typeof flags[key] === "string" ? (flags[key] as string) : undefined);
+const text = (flags: Flags, key: string) => {
+  if (flags[key] === undefined) return undefined;
+  if (typeof flags[key] !== "string") throw new Error(`Missing value for --${key}.`);
+  return flags[key] as string;
+};
+const checkFlags = (flags: Flags, allowed: readonly string[]) => {
+  const unknown = Object.keys(flags).find((flag) => !allowed.includes(flag));
+  if (unknown) throw new Error(`Unknown option --${unknown}.`);
+};
 const print = (line: string) => process.stdout.write(`${line}\n`);
 
 /** For a person. Names, files and errors come from elsewhere: they must not be able to rewrite the screen. */
@@ -33,7 +41,7 @@ function printOutcome(outcome: FolderOutcome): void {
     for (const member of outcome.unconfirmed) say(`    ${member.memberNumber} · id ${member.id}`);
   }
   for (const member of outcome.members) {
-    say(`  ${member.memberNumber}: ${member.lines} lines, ${RESULT[member.result]}${member.error ? ` (${member.error})` : ""}`);
+    say(`  ${member.memberNumber}: ${member.lines} lines, ${RESULT[member.result] ?? member.result}${member.error ? ` (${member.error})` : ""}`);
   }
 }
 
@@ -47,6 +55,7 @@ export async function runSociety(action: string | undefined, target: string | un
   const api: SocietyApi = { apiKey, apiUrl };
 
   if (action === "members") {
+    checkFlags(flags, ["key", "api-url", "json"]);
     const { society, members } = await listMembers(api);
     const trusted = trustedMembers();
     const here = (member: (typeof members)[number]) => member.status === "approved" && trusted(member);
@@ -67,9 +76,10 @@ export async function runSociety(action: string | undefined, target: string | un
   }
 
   if (action === "approve" || action === "refuse") {
+    checkFlags(flags, ["key", "api-url", "json"]);
     if (!target) throw new Error("Missing id. Run `palindrom society members` to see the requests.");
     const { members } = await listMembers(api);
-    const chosen = [target, ...others].map((id) => {
+    const chosen = [...new Set([target, ...others])].map((id) => {
       const member = members.find((candidate) => candidate.id === id);
       if (!member) throw new Error(`Unknown id "${id}". Nothing was changed. Run \`palindrom society members\` to see the requests.`);
       return member;
@@ -86,6 +96,10 @@ export async function runSociety(action: string | undefined, target: string | un
   }
 
   if (action === "check" || action === "send" || action === "watch") {
+    checkFlags(
+      flags,
+      action === "watch" ? ["member-column", "once", "interval", "key", "api-url", "json"] : ["member-column", "key", "api-url", "json"],
+    );
     if (!target) throw new Error(action === "watch" ? "Missing folder." : "Missing file (.csv, .tsv, .xlsx).");
     const memberColumn = text(flags, "member-column");
     if (!memberColumn) throw new Error('Missing --member-column "<name of the column with the member number>".');
@@ -104,25 +118,35 @@ export async function runSociety(action: string | undefined, target: string | un
     const seconds = Number(text(flags, "interval") ?? 60);
     if (!Number.isFinite(seconds) || seconds < 5) throw new Error("--interval must be at least 5 seconds.");
     const pass = folderSender(api, target, memberColumn);
-    const report = (outcomes: FolderOutcome[]) => {
-      for (const outcome of outcomes) {
-        if (asJson) print(JSON.stringify(outcome));
-        else printOutcome(outcome);
-      }
-    };
     if (flags.once === true || flags.once === "true") {
       const outcomes = await pass();
-      report(outcomes);
+      if (asJson) print(JSON.stringify({ directory: target, outcomes }, null, 2));
+      else for (const outcome of outcomes) printOutcome(outcome);
       return outcomes.some(hasFailed) ? 1 : 0;
     }
     if (!asJson) say(`Watching ${target} every ${seconds} s. Ctrl+C to stop.`);
+    let lastErrors = new Map<string, string>();
     for (;;) {
+      const errors = new Map<string, string>();
       try {
-        report(await pass());
+        for (const outcome of await pass()) {
+          if ("error" in outcome) {
+            errors.set(outcome.file, outcome.error);
+            if (lastErrors.get(outcome.file) === outcome.error) continue;
+          }
+          if (asJson) print(JSON.stringify(outcome));
+          else printOutcome(outcome);
+        }
       } catch (error) {
         // Network down, server restarting: the next pass tries again.
-        process.stderr.write(`Error: ${printable(error instanceof Error ? error.message : String(error))}\n`);
+        const message = error instanceof Error ? error.message : String(error);
+        errors.set("", message);
+        if (lastErrors.get("") !== message) {
+          if (asJson) print(JSON.stringify({ file: target, error: message }));
+          else process.stderr.write(`Error: ${printable(message)}\n`);
+        }
       }
+      lastErrors = errors;
       await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
     }
   }

@@ -1,9 +1,11 @@
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { parseArgs } from "../src/cli.js";
+import { addMediaTags } from "../src/cue/media.js";
 import { normalizeCueUsageType, parseCueDurationSeconds, smpteToSeconds } from "../src/cue/normalize.js";
 import { extractCueSheet, inferUsageFromContext, isIgnorableClip } from "../src/cue/parsers.js";
 import { parsePremiereProject } from "../src/cue/premiere.js";
@@ -13,9 +15,11 @@ import { callMcpTool, handleJsonRpcMessage } from "../src/mcp/server.js";
 import { createMcpSession } from "../src/mcp/session.js";
 import { readInputFile } from "../src/safety/files.js";
 import { createTrackFilter } from "../src/safety/filter.js";
+import { runSociety } from "../src/society/command.js";
 import { folderSender } from "../src/society/send.js";
 import { parseDelimited, readTable, splitByMember } from "../src/society/split.js";
-import { quoteBar, readBarFlags } from "../src/venue/bar.js";
+import { cueSheetDocumentSchema } from "../src/types.js";
+import { askBarAnswers, quoteBar, readBarFlags, readNumber } from "../src/venue/bar.js";
 import { parseBoxOfficeReportCsv, parseBoxOfficeReportFile, parseTime } from "../src/venue/report.js";
 import { processVenueReportFile, startVenueFolderWatch, type WatchFileOutcome } from "../src/venue/watch.js";
 import { parseXlsxTable } from "../src/venue/xlsx.js";
@@ -651,5 +655,208 @@ CHANNEL\tEVENT\tCLIP NAME\tSTART TIME\tEND TIME\tDURATION\tSTATE
     expect(freeReport.report.notices.some((n) => /performer fees/i.test(n))).toBe(true);
     expect(freeReport.report.notices.some((n) => /recorded music/i.test(n))).toBe(true);
     expect(freeReport.report.notices.some((n) => /Tariff 4\.B/i.test(n))).toBe(true);
+  });
+});
+
+describe("third-pass audit regressions", () => {
+  it("rejects non-boolean MCP flags, supports sports & bar in MCP venue, and rejects JSON-RPC arrays", async () => {
+    const csvPath = join(root, "mcp-strict.csv");
+    writeFileSync(csvPath, "Date,Artiste,Recettes\n2026-10-10,Ariane Roy,1149.75\n");
+    expect(
+      await callMcpTool("venue", "palindrom_venue_parse_report", { filePath: csvPath, today: "2026-10-20", taxesIncluded: "false" }),
+    ).toMatchObject({ isError: true });
+    expect(
+      await callMcpTool("venue", "palindrom_venue_parse_report", { filePath: csvPath, today: "2026-10-20", associationMember: "false" }),
+    ).toMatchObject({ isError: true });
+
+    const sports = await callMcpTool("venue", "palindrom_venue_parse_report", {
+      filePath: csvPath,
+      today: "2026-10-20",
+      event: "sports",
+      taxesIncluded: true,
+    });
+    expect(sports.isError).toBeUndefined();
+    expect(sports.data).toMatchObject({ event: "sports", estimates: { socanTariff9Total: 8, resoundTotal: 0.48 } });
+    expect(
+      await callMcpTool("venue", "palindrom_venue_parse_report", {
+        filePath: csvPath,
+        today: "2026-10-20",
+        event: "sports",
+        associationMember: true,
+      }),
+    ).toMatchObject({ isError: true });
+
+    const bar = await callMcpTool("venue", "palindrom_venue_bar", {
+      openDays: 3,
+      months: 12,
+      danceCapacity: 200,
+      today: "2026-12-30",
+      lang: "fr",
+    });
+    expect(bar.isError).toBeUndefined();
+    expect(bar.data).toMatchObject({ venue: "bar", estimates: { combinedTotalBeforeTaxes: 1552.91 } });
+    expect(await callMcpTool("venue", "palindrom_venue_bar", { openDays: "3" })).toMatchObject({ isError: true });
+
+    expect(await callMcpTool("producer", "palindrom_cue_extract", { filePath: "x.edl", airDate: 20261010 })).toMatchObject({ isError: true });
+    expect(
+      await callMcpTool("producer", "palindrom_cue_export_csv", {
+        document: { productionTitle: "Série", cues: [{ cueTitle: "Été", durationSeconds: 10 }] },
+        lang: "es",
+      }),
+    ).toMatchObject({ isError: true });
+    expect(await handleJsonRpcMessage("producer", [])).toMatchObject({ error: { code: -32600 } });
+  });
+
+  it("handles leading-zero French decimals, date fallbacks, XLSX currency formats, relative targets, and symmetric I/O errors", async () => {
+    const csv =
+      "Date;Heure;Artiste;Recettes hors taxes\n" +
+      "05/05/2026;;A;0,500\n" +
+      "05/05/2026 20:00;;B;1,000\n";
+    const parsed = parseBoxOfficeReportCsv(csv, { today: "2026-10-20" });
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.report.concerts.map((c) => [c.artist, c.performedOn, c.startTime, c.amountBeforeTaxes])).toEqual([
+      ["A", "2026-05-05", "", 0.5],
+      ["B", "2026-05-05", "20:00", 1000],
+    ]);
+    expect(readNumber("0,500")).toBeNull();
+    expect(readNumber("1,000")).toBe(1000);
+
+    const mixedInvalidDate = "Date,Artiste,Recettes hors taxes\n04/15/2026,Valid,100\n25/30/2026,Bad,50\n";
+    const r2 = parseBoxOfficeReportCsv(mixedInvalidDate, { today: "2026-10-20" });
+    expect(r2.ok && r2.report.concerts).toHaveLength(1);
+
+    const neg = parseBoxOfficeReportCsv("Date,Artiste,Recettes hors taxes\n2026-05-05,A,100\n2026-05-06,B,-50\n", { today: "2026-10-20" });
+    expect(neg.ok).toBe(false);
+    if (!neg.ok) expect(neg.error).toMatch(/negative net receipts/i);
+
+    const missingXlsx = join(root, "does-not-exist.xlsx");
+    expect(() => parseBoxOfficeReportFile(missingXlsx, { today: "2026-10-20" })).toThrow();
+    expect(await processVenueReportFile(missingXlsx, { today: "2026-10-20" })).toMatchObject({ status: "error", retry: true });
+
+    const xlsx = buildMinimalXlsx({
+      "xl/workbook.xml": `<?xml version="1.0"?><workbook><sheets><sheet name="Hidden" sheetId="1" state="hidden" r:id="rId1"/><sheet name="Data" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<?xml version="1.0"?><Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Target="../xl/worksheets/sheet2.xml"/></Relationships>`,
+      "xl/styles.xml": `<?xml version="1.0"?><styleSheet>
+        <numFmts count="2">
+          <numFmt numFmtId="164" formatCode="#,##0.00\\ CAD"/>
+          <numFmt numFmtId="165" formatCode="0.00 USD"/>
+        </numFmts>
+        <cellXfs count="3"><xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/></cellXfs>
+      </styleSheet>`,
+      "xl/worksheets/sheet1.xml": `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Wrong</t></is></c></row></sheetData></worksheet>`,
+      "xl/worksheets/sheet2.xml": `<?xml version="1.0"?><worksheet><sheetData>
+        <row r="1"><c r="A1" t="inlineStr"><is><t>Date</t></is></c><c r="B1" t="inlineStr"><is><t>Artiste</t></is></c><c r="C1" t="inlineStr"><is><t>Recettes hors taxes</t></is></c></row>
+        <row r="2"><c r="A2" t="inlineStr"><is><t>2026-10-10</t></is></c><c r="B2" t="inlineStr"><is><t>A</t></is></c><c r="C2" t="n" s="1"><v>1500</v></c></row>
+        <row r="3"><c r="A3" t="inlineStr"><is><t>2026-10-11</t></is></c><c r="B3" t="inlineStr"><is><t>B</t></is></c><c r="C3" t="n" s="2"><v>250</v></c></row>
+      </sheetData></worksheet>`,
+    });
+    const xPath = join(root, "rel-currency.xlsx");
+    writeFileSync(xPath, xlsx);
+    const rx = parseBoxOfficeReportFile(xPath, { today: "2026-10-20" });
+    expect(rx.ok).toBe(true);
+    if (!rx.ok) return;
+    expect(rx.report.concerts.map((c) => c.amountBeforeTaxes)).toEqual([1500, 250]);
+
+    const typed = ["3", "12", "0", "5", "2", "0", "0"];
+    const barAnswers = await askBarAnswers("fr", async () => typed.shift()!);
+    expect(barAnswers.karaokeDays).toBe(2);
+    expect(typed).toEqual([]);
+  });
+
+  it("handles Reaper CSV M:SS.mmm, CR-only CSV, XML entity decoding, out-of-order PT stereo, schema truncation, MP4 size=0, and cue watch media ignore", () => {
+    expect(parseCueDurationSeconds("0:15.500")).toBe(16);
+    const reaperCsv = "#,Name,Start,End,Length\rR1,Intro,0:00.000,0:15.500,0:15.500\rR2,Outro,1:00.000,1:30.400,\r";
+    const reaper = extractCueSheet(reaperCsv, { filename: "regions.csv" });
+    expect(reaper.document.cues.map((c) => [c.cueTitle, c.durationSeconds])).toEqual([
+      ["Intro", 16],
+      ["Outro", 30],
+    ]);
+
+    const fcpxml = `<fcpxml><project name="L&#x2019;&#39;hiver &amp;lt;test&amp;gt;"><sequence><spine>
+      <asset-clip name="A&amp;lt;B&#39;s.wav" audioRole="${"music_".repeat(30)}" offset="0s" duration="240/24s"/>
+    </spine></sequence></project></fcpxml>`;
+    const xmlRes = extractCueSheet(fcpxml, { filename: "entities.fcpxml" });
+    expect(xmlRes.document.productionTitle).toBe("L’'hiver &lt;test&gt;");
+    expect(xmlRes.document.cues[0]!.rawClipName).toBe("A&lt;B's.wav");
+    expect(cueSheetDocumentSchema.safeParse(xmlRes.document).success).toBe(true);
+
+    const ptReversed = `SESSION NAME:\tS\nTRACK NAME:\tMX St\nCHANNEL\tEVENT\tCLIP NAME\tSTART TIME\tEND TIME\tDURATION\tSTATE\n2\t1\tSong.R.wav\t01:00:00:00\t01:00:15:00\t00:00:15:00\tUnmuted\n1\t1\tSong.L.wav\t01:00:00:00\t01:00:15:00\t00:00:15:00\tUnmuted\n`;
+    expect(extractCueSheet(ptReversed, { filename: "rev.txt" }).document.cues).toHaveLength(1);
+
+    // MP4 atom with size=0 (extends to end of parent)
+    const atom = (type: string, body: Buffer, zeroSize = false) => {
+      const size = Buffer.alloc(4);
+      size.writeUInt32BE(zeroSize ? 0 : 8 + body.length);
+      return Buffer.concat([size, Buffer.from(type, "latin1"), body]);
+    };
+    const dataPayload = Buffer.concat([Buffer.from([0, 0, 0, 1, 0, 0, 0, 0]), Buffer.from("Zéro")]);
+    const m4a = Buffer.concat([
+      atom("ftyp", Buffer.from("M4A \0\0\0\0")),
+      atom("moov", atom("udta", atom("meta", Buffer.concat([Buffer.alloc(4), atom("ilst", atom("©nam", atom("data", dataPayload, true), true), true)]), true), true)),
+    ]);
+    const m4aPath = join(root, "zero-size.m4a");
+    writeFileSync(m4aPath, m4a);
+    expect(readMusicTags(m4aPath).title).toBe("Zéro");
+
+    // Media matching: Theme.L.wav-01 -> Theme.wav, and ignoring Audio Previews in cue watch
+    const mediaDir = join(root, "media-match");
+    const previewDir = join(mediaDir, "Adobe Premiere Pro Audio Previews");
+    const watchOut = join(root, "media-watch-out");
+    mkdirSync(previewDir, { recursive: true });
+    const wavWithTitle = (title: string) => {
+      const chunk = (id: string, body: Buffer) => {
+        const s = Buffer.alloc(4);
+        s.writeUInt32LE(body.length);
+        return Buffer.concat([Buffer.from(id), s, body, Buffer.alloc(body.length % 2)]);
+      };
+      return Buffer.concat([Buffer.from("RIFF\0\0\0\0WAVE"), chunk("LIST", Buffer.concat([Buffer.from("INFO"), chunk("INAM", Buffer.from(`${title}\0`))]))]);
+    };
+    writeFileSync(join(mediaDir, "Theme.wav"), wavWithTitle("Real Theme"));
+    writeFileSync(join(previewDir, "Theme.wav"), wavWithTitle("Conflicting Preview"));
+    const doc = cueSheetDocumentSchema.parse({ productionTitle: "T", cues: [{ cueTitle: "Theme", rawClipName: "Theme.L.wav-01", durationSeconds: 10 }] });
+    expect(addMediaTags(doc, { folder: mediaDir }).document.cues[0]!.cueTitle).toBe("Theme"); // conflicted without ignoreDirs
+    writeFileSync(
+      join(mediaDir, "Ep01.edl"),
+      `TITLE: EP01\n001  AX  AA  C  00:00:00:00 00:00:10:00 01:00:00:00 01:00:10:00\n* FROM CLIP NAME: Theme.L.wav-01\n`,
+    );
+    const watchOutcomes = scanCueFolder({ directory: mediaDir, outDirectory: watchOut });
+    expect(watchOutcomes).toHaveLength(1);
+    expect(watchOutcomes[0]).toMatchObject({ status: "written", media: { filesFound: 1, ambiguous: 0 } });
+    expect(readFileSync(join(watchOut, "Ep01.edl.json"), "utf8")).toContain("Real Theme");
+  });
+
+  it("fixes parseArgs empty string, validates CLI flags & JSON errors, and outputs valid JSON for society watch --once --json", async () => {
+    expect(parseArgs(["cue", "extract", "--title", "", "file.edl"])).toEqual({
+      positionals: ["cue", "extract", "file.edl"],
+      flags: { title: "" },
+    });
+
+    const runCliProc = (...args: string[]) =>
+      spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", ...args], { encoding: "utf8" });
+
+    const missingCsv = runCliProc("venue", "parse", join(root, "nope.csv"), "--json");
+    expect(missingCsv.status).toBe(2);
+    expect(JSON.parse(missingCsv.stdout)).toMatchObject({ ok: false });
+
+    const badFlag = runCliProc("venue", "parse", join(root, "nope.csv"), "--tax-included", "--json");
+    expect(badFlag.status).toBe(1);
+    expect(JSON.parse(badFlag.stdout)).toMatchObject({ ok: false, error: expect.stringMatching(/Unknown option --tax-included/) });
+
+    const missingTrack = runCliProc("cue", "extract", join(root, "nope.edl"), "--track", "--json");
+    expect(missingTrack.status).toBe(1);
+    expect(JSON.parse(missingTrack.stdout)).toMatchObject({ ok: false, error: expect.stringMatching(/Missing value for --track/) });
+
+    const socDir = join(root, "soc-json-once");
+    mkdirSync(socDir, { recursive: true });
+    const written: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(Response.json({ society: "s", members: [] }));
+    vi.spyOn(process.stdout, "write").mockImplementation((chunk) => written.push(String(chunk)) > 0);
+    try {
+      await runSociety("watch", socDir, { "member-column": "No", once: true, json: true, key: "palindrom_society_test", "api-url": "https://app.test.invalid" });
+      expect(JSON.parse(written.join(""))).toEqual({ directory: socDir, outcomes: [] });
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

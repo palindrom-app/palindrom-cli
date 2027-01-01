@@ -7,7 +7,9 @@ import { writeAssistantCsv } from "../safety/files.js";
 import { createTrackFilter } from "../safety/filter.js";
 import { localIsoDate, printable } from "../safety/text.js";
 import { cueSheetDocumentSchema, type PalindromProfile, venueConcertsDocumentSchema } from "../types.js";
+import { quoteBar, readBarFlags } from "../venue/bar.js";
 import { parseBoxOfficeReportFile } from "../venue/report.js";
+import { toSportsReport } from "../venue/sports.js";
 import { VERSION } from "../version.js";
 
 /*
@@ -121,16 +123,40 @@ const VENUE_TOOLS: readonly McpToolDef[] = [
       properties: {
         filePath: { type: "string", description: "Path to the local box-office CSV, TSV, or XLSX file." },
         today: { type: "string", description: "Reference date YYYY-MM-DD (defaults to today)." },
+        event: {
+          type: "string",
+          enum: ["concert", "sports"],
+          description: "Event type (default: 'concert'). Sports events use SOCAN Tariff 9 + Ré:Sonne (quarterly) and are never submitted to Palindrom.",
+        },
         taxesIncluded: {
           type: "boolean",
           description: "Set true ONLY if the venue confirmed receipts include Québec GST/QST (14.975%).",
         },
         associationMember: {
           type: "boolean",
-          description: "Set true if the venue is a CAPACOA, PACT, or RIDEAU member (exempt from per-concert $15 Ré:Sonne fee).",
+          description: "Set true if the venue is a CAPACOA, PACT, or RIDEAU member (exempt from per-concert $15 Ré:Sonne fee; concerts only).",
         },
       },
       required: ["filePath"],
+    },
+  },
+  {
+    name: "palindrom_venue_bar",
+    annotations: LOCAL_READ,
+    description:
+      "Estimates annual SOCAN + Ré:Sonne music licences for a bar or club (dancing, karaoke, live musicians, background music) 100% locally. Sends nothing to Palindrom.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        openDays: { type: "number", description: "Days a week the venue is open (1 to 7). Required for danceCapacity or area." },
+        months: { type: "number", description: "Months a year the venue is open (1 to 12). Required for danceCapacity or area." },
+        danceCapacity: { type: "number", description: "Legal capacity of the room where dancing to recorded music / DJ takes place (0 if none)." },
+        karaokeDays: { type: "number", description: "Days of karaoke per week (0 to 7, cannot exceed openDays)." },
+        performerFees: { type: "number", description: "Annual fees paid to live musicians in CAD (0 if none)." },
+        area: { type: "number", description: "Area in square metres with background music (0 if none or supplier pays)." },
+        lang: { type: "string", enum: ["fr", "en"] },
+        today: { type: "string", description: "Reference date YYYY-MM-DD (defaults to today)." },
+      },
     },
   },
   {
@@ -151,6 +177,7 @@ const VENUE_TOOLS: readonly McpToolDef[] = [
               startTime: { type: "string" },
               amountBeforeTaxes: { type: "number" },
               isFree: { type: "boolean" },
+              promoter: { type: "string" },
             },
             required: ["artist", "performedOn"],
           },
@@ -221,9 +248,9 @@ export async function callMcpTool(
       fps = args.fps;
     }
     let airDate: string | null = null;
-    if (typeof args.airDate === "string" && args.airDate.trim()) {
-      airDate = parseIsoDate(args.airDate);
-      if (!airDate) return { isError: true, data: { error: `Invalid airDate "${args.airDate}". Expected YYYY-MM-DD.` } };
+    if (args.airDate !== undefined && args.airDate !== null && args.airDate !== "") {
+      airDate = typeof args.airDate === "string" ? parseIsoDate(args.airDate) : null;
+      if (!airDate) return { isError: true, data: { error: `Invalid airDate "${String(args.airDate)}". Expected YYYY-MM-DD.` } };
     }
     const format = args.format === undefined ? "auto" : args.format;
     if (typeof format !== "string" || !SUPPORTED_CUE_FORMATS.includes(format as SupportedCueFormat)) {
@@ -260,6 +287,9 @@ export async function callMcpTool(
     const validation = validateCueSheet(parsed.data);
     if (!validation.valid) {
       return { isError: true, data: { error: "Cue sheet has blocking validation errors.", validation } };
+    }
+    if (args.lang !== undefined && args.lang !== "fr" && args.lang !== "en") {
+      return { isError: true, data: { error: `Invalid lang "${String(args.lang)}". Expected "fr" or "en".` } };
     }
     const lang = args.lang === "en" ? "en" : "fr";
     const csv = buildSocanCueSheetCsv(parsed.data, lang);
@@ -310,12 +340,64 @@ export async function callMcpTool(
       if (!parsedToday) return { isError: true, data: { error: `Invalid today date "${String(args.today)}". Expected YYYY-MM-DD.` } };
       today = parsedToday;
     }
+    const event = args.event === undefined ? "concert" : args.event;
+    if (event !== "concert" && event !== "sports") {
+      return { isError: true, data: { error: `Invalid event "${String(event)}". Expected "concert" or "sports".` } };
+    }
+    if (args.taxesIncluded !== undefined && typeof args.taxesIncluded !== "boolean") {
+      return { isError: true, data: { error: "taxesIncluded must be a boolean." } };
+    }
+    if (args.associationMember !== undefined && typeof args.associationMember !== "boolean") {
+      return { isError: true, data: { error: "associationMember must be a boolean." } };
+    }
+    const taxesIncluded = args.taxesIncluded === true;
+    const associationMember = args.associationMember === true;
+    if (event === "sports" && associationMember) {
+      return { isError: true, data: { error: "associationMember is for concerts only." } };
+    }
     const res = parseBoxOfficeReportFile(filePath, {
       today,
-      taxesIncluded: Boolean(args.taxesIncluded),
-      associationMember: Boolean(args.associationMember),
+      taxesIncluded,
+      associationMember,
     });
-    return res.ok ? { data: res.report } : { isError: true, data: { error: res.error } };
+    if (!res.ok) return { isError: true, data: { error: res.error } };
+    return { data: event === "sports" ? toSportsReport(res.report) : res.report };
+  }
+
+  if (name === "palindrom_venue_bar") {
+    let today = localIsoDate();
+    if (args.today !== undefined) {
+      const parsedToday = typeof args.today === "string" ? parseIsoDate(args.today) : null;
+      if (!parsedToday) return { isError: true, data: { error: `Invalid today date "${String(args.today)}". Expected YYYY-MM-DD.` } };
+      today = parsedToday;
+    }
+    if (args.lang !== undefined && args.lang !== "fr" && args.lang !== "en") {
+      return { isError: true, data: { error: `Invalid lang "${String(args.lang)}". Expected "fr" or "en".` } };
+    }
+    const lang = args.lang === "fr" ? "fr" : "en";
+    const map: Array<[string, string]> = [
+      ["openDays", "open-days"],
+      ["months", "months"],
+      ["danceCapacity", "dance-capacity"],
+      ["karaokeDays", "karaoke-days"],
+      ["performerFees", "performer-fees"],
+      ["area", "area"],
+    ];
+    const barFlags: Record<string, string | boolean> = {};
+    for (const [prop, flag] of map) {
+      const val = args[prop];
+      if (val === undefined) continue;
+      if (typeof val !== "number" || !Number.isFinite(val)) {
+        return { isError: true, data: { error: `${prop} must be a finite number.` } };
+      }
+      barFlags[flag] = String(val);
+    }
+    try {
+      const answers = readBarFlags(barFlags);
+      return { data: quoteBar(answers, { today, lang }) };
+    } catch (error) {
+      return { isError: true, data: { error: error instanceof Error ? error.message : String(error) } };
+    }
   }
 
   if (name === "palindrom_venue_submit") {
@@ -357,7 +439,7 @@ export async function handleJsonRpcMessage(
   rawMessage: unknown,
   options?: McpOptions,
 ): Promise<Record<string, unknown> | null> {
-  if (!rawMessage || typeof rawMessage !== "object") {
+  if (!rawMessage || typeof rawMessage !== "object" || Array.isArray(rawMessage)) {
     return { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } };
   }
   const msg = rawMessage as { id?: unknown; method?: unknown; params?: unknown };

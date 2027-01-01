@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, openSync, readSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, fstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -59,4 +59,30 @@ export function writeAssistantCsv(requested: string, content: string): string {
     throw error;
   }
   return path;
+}
+
+/** Writes a file via a sibling `.tmp` + atomic rename, cleaning up the temp file on failure. */
+export function writeFileAtomic(path: string, content: string, options: { mode?: number; dirMode?: number } = {}): void {
+  if (options.dirMode !== undefined) {
+    mkdirSync(dirname(path), { recursive: true, mode: options.dirMode });
+  }
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, content, options.mode !== undefined ? { encoding: "utf8", mode: options.mode } : "utf8");
+    if (options.mode !== undefined) {
+      try {
+        chmodSync(tmp, options.mode);
+      } catch {
+        // Ignore on platforms where chmod is unsupported.
+      }
+    }
+    renameSync(tmp, path);
+  } catch (error) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup failure.
+    }
+    throw error;
+  }
 }

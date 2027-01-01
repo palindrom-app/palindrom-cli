@@ -95,13 +95,15 @@ export function parseCueDurationSeconds(value: string | null | undefined, fps = 
     return hours * 3600 + minutes * 60 + seconds;
   }
 
-  // MM:SS
-  const ms = /^(\d{1,3}):(\d{1,2})$/.exec(trimmed);
+  // MM:SS or MM:SS.fff (e.g. Reaper Region CSV `0:15.500`)
+  const ms = /^(\d{1,3}):(\d{1,2})(?:\.(\d{1,3}))?$/.exec(trimmed);
   if (ms) {
     const minutes = Number(ms[1]);
     const seconds = Number(ms[2]);
     if (seconds >= 60) return null;
-    return minutes * 60 + seconds;
+    const frac = ms[3] ? Number(ms[3]) / 10 ** ms[3].length : 0;
+    const total = minutes * 60 + seconds + frac;
+    return total > 0 ? Math.max(1, Math.round(total)) : 0;
   }
 
   // Human notation: "1m30s", "2m 05s", "2m"
@@ -118,6 +120,37 @@ export function parseCueDurationSeconds(value: string | null | undefined, fps = 
     return Math.round(num);
   }
 
+  return null;
+}
+
+/** Parses timeline positions (`HH:MM:SS:FF`, `HH:MM:SS`, `MM:SS`, `M:SS.mmm`, `12.5s`) into fractional seconds. */
+export function parseTimelinePositionSeconds(value: string | null | undefined, fps = 24): number | null {
+  if (!value) return null;
+  const trimmed = value.trim().toLowerCase();
+  if (!trimmed) return null;
+  const smpte = smpteToSeconds(trimmed, fps);
+  if (smpte !== null) return smpte;
+  const hms = /^(\d{1,2}):(\d{1,2}):(\d{1,2})$/.exec(trimmed);
+  if (hms) {
+    const hours = Number(hms[1]);
+    const minutes = Number(hms[2]);
+    const seconds = Number(hms[3]);
+    if (minutes >= 60 || seconds >= 60) return null;
+    return hours * 3600 + minutes * 60 + seconds;
+  }
+  const ms = /^(\d{1,3}):(\d{1,2})(?:\.(\d{1,3}))?$/.exec(trimmed);
+  if (ms) {
+    const minutes = Number(ms[1]);
+    const seconds = Number(ms[2]);
+    if (seconds >= 60) return null;
+    const frac = ms[3] ? Number(ms[3]) / 10 ** ms[3].length : 0;
+    return minutes * 60 + seconds + frac;
+  }
+  const plainSec = /^(\d+(?:[.,]\d+)?)\s*(?:s|sec|secs)?$/.exec(trimmed);
+  if (plainSec) {
+    const num = Number(plainSec[1]!.replace(",", "."));
+    if (Number.isFinite(num) && num >= 0 && num <= 86_400 * 10) return num;
+  }
   return null;
 }
 

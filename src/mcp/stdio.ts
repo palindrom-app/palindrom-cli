@@ -15,6 +15,10 @@ export function startMcpStdioServer(explicitProfile?: PalindromProfile): void {
   const session = createMcpSession(profile, (message) => process.stdout.write(`${JSON.stringify(message)}\n`));
   const lines = createInterface({ input: process.stdin, terminal: false });
   // Not awaited: the person's answer to a question arrives on a later line.
-  lines.on("line", (line) => void session.receive(line));
+  lines.on("line", (line) => {
+    void session.receive(line).catch((error: unknown) => {
+      process.stderr.write(`Error: ${error instanceof Error ? error.message : String(error)}\n`);
+    });
+  });
   lines.on("close", () => session.close());
 }

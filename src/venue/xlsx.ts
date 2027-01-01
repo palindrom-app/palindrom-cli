@@ -1,3 +1,4 @@
+import { posix } from "node:path";
 import { inflateRawSync } from "node:zlib";
 import { xmlElements } from "../safety/xml.js";
 
@@ -220,7 +221,9 @@ function parseTemporalStyleIndices(stylesXml: string | undefined): { dateStyles:
     const code = rawCode
       .replace(/"[^"]*"/g, "")
       .replace(/\[[^\]]*\]/g, "")
-      .replace(/[\\_*]./g, "");
+      .replace(/[\\_*]./g, "")
+      .replace(/\b(?:cad|usd|eur|gbp|aud|chf|ca)\b/g, "");
+    if (code.includes("#")) continue;
     if (/[yd]/.test(code)) customDateFmtIds.add(Number(idMatch[1]));
     else if (/[hs]/.test(code)) customTimeFmtIds.add(Number(idMatch[1]));
   }
@@ -298,7 +301,7 @@ function findFirstWorksheetXml(zip: { readEntry(name: string): Buffer | undefine
         const targetMatch = /\bTarget="([^"]+)"/.exec(attrs);
         if (!targetMatch) break;
         const target = normalizeZipPath(targetMatch[1]!);
-        const resolved = target.startsWith("xl/") ? target : `xl/${target}`;
+        const resolved = normalizeZipPath(posix.normalize(target.startsWith("xl/") ? target : `xl/${target}`));
         const buf = zip.readEntry(resolved);
         if (buf) return buf.toString("utf8");
         break;
