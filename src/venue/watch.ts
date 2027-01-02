@@ -5,7 +5,6 @@ import { localIsoDate } from "../safety/text.js";
 import { parseBoxOfficeReportFile, type ParsedVenueReport } from "./report.js";
 
 const REPORT_EXT = /\.(csv|tsv|txt|xlsx)$/i;
-const MAX_SUBMIT_BATCH = 200;
 
 export type WatchFileOutcome =
   | {
@@ -80,29 +79,22 @@ export async function processVenueReportFile(
     return { file, status: "error", error: "Missing PALINDROM_API_KEY for --submit." };
   }
 
-  const aggregate: SubmitVenueConcertsResponse = { ok: true, added: 0, skippedExisting: 0, skippedUpcoming: 0 };
-  for (let i = 0; i < parsed.report.concerts.length; i += MAX_SUBMIT_BATCH) {
-    const batch = parsed.report.concerts.slice(i, i + MAX_SUBMIT_BATCH);
-    let submitted: Awaited<ReturnType<typeof submitVenueConcerts>>;
-    try {
-      submitted = await submitVenueConcerts(batch, {
-        apiKey: options.apiKey,
-        apiUrl: options.apiUrl,
-        fetchImpl: options.fetchImpl,
-      });
-    } catch (error) {
-      return { file, status: "error", error: errorText(error), retry: true };
-    }
-    if (!submitted.ok) {
-      const message = submitted.error.startsWith("HTTP ") ? submitted.error : `HTTP ${submitted.status}: ${submitted.error}`;
-      return { file, status: "error", error: message, retry: isTemporary(submitted.status) };
-    }
-    aggregate.added += submitted.data.added;
-    aggregate.skippedExisting += submitted.data.skippedExisting;
-    aggregate.skippedUpcoming += submitted.data.skippedUpcoming;
+  let submitted: Awaited<ReturnType<typeof submitVenueConcerts>>;
+  try {
+    submitted = await submitVenueConcerts(parsed.report.concerts, {
+      apiKey: options.apiKey,
+      apiUrl: options.apiUrl,
+      fetchImpl: options.fetchImpl,
+    });
+  } catch (error) {
+    return { file, status: "error", error: errorText(error), retry: true };
+  }
+  if (!submitted.ok) {
+    const message = submitted.error.startsWith("HTTP ") ? submitted.error : `HTTP ${submitted.status}: ${submitted.error}`;
+    return { file, status: "error", error: message, retry: isTemporary(submitted.status) };
   }
 
-  return { file, status: "submitted", report: parsed.report, submission: aggregate };
+  return { file, status: "submitted", report: parsed.report, submission: submitted.data };
 }
 
 /** Scans all eligible report files currently in `directory` once and returns their outcomes. */

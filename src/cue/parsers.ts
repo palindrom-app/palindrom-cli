@@ -1,5 +1,5 @@
 import type { TrackFilter } from "../safety/filter.js";
-import { xmlElements } from "../safety/xml.js";
+import { stripXmlElements, xmlElements } from "../safety/xml.js";
 import type { CueItem, CueSheetDocument } from "../types.js";
 import { cleanClipTitle, normalizeCueUsageType, normalizeIswc, normalizeText, parseCueDurationSeconds, parseTimelinePositionSeconds, smpteToSeconds } from "./normalize.js";
 import { mergePieces } from "./pieces.js";
@@ -393,6 +393,11 @@ export function parseFcpxml(
     while ((match = fcpxmlRegex.exec(content)) !== null) {
       const tagType = match[1]!.toLowerCase();
       const attrs = match[2] ?? "";
+      const enabled = xmlAttr(attrs, "enabled");
+      if (enabled === "0" || /^false$/i.test(enabled ?? "")) {
+        skipped += 1;
+        continue;
+      }
       const name = xmlAttr(attrs, "name");
       const role = xmlAttr(attrs, "audioRole") ?? xmlAttr(attrs, "role") ?? (tagType === "audio" ? "audio" : null);
       const durationRaw = xmlAttr(attrs, "duration");
@@ -444,12 +449,12 @@ export function parseFcpxml(
       const tracks = [...xmlElements(audio.body, "track")];
       const trackBlocks = tracks.length > 0 ? tracks.map((t, idx) => ({ body: t.body, index: idx + 1 })) : [{ body: audio.body, index: 0 }];
       for (const trackBlock of trackBlocks) {
-        const beforeClips = trackBlock.body.split(/<clipitem[\s>]/i)[0] ?? "";
-        if (/<enabled>\s*false\s*<\/enabled>/i.test(beforeClips)) {
+        const trackOwn = stripXmlElements(stripXmlElements(trackBlock.body, "clipitem"), "transitionitem");
+        if (/<enabled>\s*false\s*<\/enabled>/i.test(trackOwn)) {
           skipped += [...xmlElements(trackBlock.body, "clipitem")].length;
           continue;
         }
-        const trackNameTag = /<name>([^<]+)<\/name>/i.exec(beforeClips);
+        const trackNameTag = /<name>([^<]+)<\/name>/i.exec(trackOwn);
         const trackLabel = trackNameTag
           ? decodeXmlEntities(trackNameTag[1]!.trim())
           : trackBlock.index > 0
@@ -460,16 +465,17 @@ export function parseFcpxml(
             skipped += 1;
             continue;
           }
-          if (/<enabled>\s*false\s*<\/enabled>/i.test(body)) {
+          const clipOwn = stripXmlElements(stripXmlElements(body, "filter"), "file");
+          if (/<enabled>\s*false\s*<\/enabled>/i.test(clipOwn)) {
             skipped += 1;
             continue;
           }
-          const nameMatch = /<name>([^<]+)<\/name>/i.exec(body);
-          const startMatch = /<start>(-?\d+)<\/start>/i.exec(body);
-          const endMatch = /<end>(-?\d+)<\/end>/i.exec(body);
-          const inMatch = /<in>(-?\d+)<\/in>/i.exec(body);
-          const outMatch = /<out>(-?\d+)<\/out>/i.exec(body);
-          const tbMatch = /<timebase>(\d+)<\/timebase>/i.exec(body);
+          const nameMatch = /<name>([^<]+)<\/name>/i.exec(clipOwn);
+          const startMatch = /<start>(-?\d+)<\/start>/i.exec(clipOwn);
+          const endMatch = /<end>(-?\d+)<\/end>/i.exec(clipOwn);
+          const inMatch = /<in>(-?\d+)<\/in>/i.exec(clipOwn);
+          const outMatch = /<out>(-?\d+)<\/out>/i.exec(clipOwn);
+          const tbMatch = /<timebase>(\d+)<\/timebase>/i.exec(clipOwn) ?? /<timebase>(\d+)<\/timebase>/i.exec(body);
           const rawName = nameMatch ? decodeXmlEntities(nameMatch[1]!.trim()) : "";
           if (!rawName || isIgnorableClip(rawName)) {
             skipped += 1;

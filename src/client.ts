@@ -132,6 +132,8 @@ export type SubmitVenueConcertsResponse = {
   skippedUpcoming: number;
 };
 
+const MAX_VENUE_SUBMIT_BATCH = 200;
+
 export async function submitVenueConcerts(
   concerts: readonly VenueConcertItem[],
   options: { apiKey: string; apiUrl: string; fetchImpl?: typeof fetch },
@@ -143,24 +145,32 @@ export async function submitVenueConcerts(
       error: `Expected a venue ticketing API key starting with "${VENUE_KEY_PREFIX}".`,
     };
   }
-  const payload = {
-    concerts: concerts.map((c) => ({
-      artist: c.artist,
-      performedOn: c.performedOn,
-      startTime: c.startTime || undefined,
-      amountBeforeTaxes: c.amountBeforeTaxes ?? undefined,
-      isFree: c.isFree,
-      promoter: c.promoter ?? undefined,
-    })),
-  };
-
-  const { response, json } = await callPalindrom(options, "/api/venues/ticketing", { body: JSON.stringify(payload) });
-  if (!response.ok || !json || json.ok === false) {
-    return {
-      ok: false,
-      status: response.status,
-      error: (typeof json?.error === "string" && json.error) || `HTTP ${response.status}`,
+  const aggregate: SubmitVenueConcertsResponse = { ok: true, added: 0, skippedExisting: 0, skippedUpcoming: 0 };
+  for (let i = 0; i < concerts.length; i += MAX_VENUE_SUBMIT_BATCH) {
+    const batch = concerts.slice(i, i + MAX_VENUE_SUBMIT_BATCH);
+    const payload = {
+      concerts: batch.map((c) => ({
+        artist: c.artist,
+        performedOn: c.performedOn,
+        startTime: c.startTime || undefined,
+        amountBeforeTaxes: c.amountBeforeTaxes ?? undefined,
+        isFree: c.isFree,
+        promoter: c.promoter ?? undefined,
+      })),
     };
+
+    const { response, json } = await callPalindrom(options, "/api/venues/ticketing", { body: JSON.stringify(payload) });
+    if (!response.ok || !json || json.ok === false) {
+      return {
+        ok: false,
+        status: response.status,
+        error: (typeof json?.error === "string" && json.error) || `HTTP ${response.status}`,
+      };
+    }
+    const data = json as unknown as SubmitVenueConcertsResponse;
+    aggregate.added += data.added;
+    aggregate.skippedExisting += data.skippedExisting;
+    aggregate.skippedUpcoming += data.skippedUpcoming;
   }
-  return { ok: true, data: json as unknown as SubmitVenueConcertsResponse };
+  return { ok: true, data: aggregate };
 }

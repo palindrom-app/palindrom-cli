@@ -77,7 +77,7 @@ export const venueConcertItemSchema = z.object({
 export type VenueConcertItem = z.infer<typeof venueConcertItemSchema>;
 
 export const venueConcertsDocumentSchema = z.object({
-  concerts: z.array(venueConcertItemSchema).min(1).max(200),
+  concerts: z.array(venueConcertItemSchema).min(1),
   taxes: z.enum(["excluded", "unknown"]).optional(),
   amountColumn: z.string().optional(),
   skippedRows: z.number().int().min(0).optional(),

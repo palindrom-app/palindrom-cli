@@ -485,6 +485,8 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         } else {
           process.stdout.write(`Exported SOCAN CSV (${validation.cueCount} cues) -> ${outPath}\n`);
         }
+      } else if (asJson) {
+        printJson({ ok: true, csv, cueCount: validation.cueCount, warnings: validation.warnings });
       } else {
         process.stdout.write(`${csv}\n`);
       }
