@@ -11,14 +11,14 @@ import { extractCueSheet, inferUsageFromContext, isIgnorableClip } from "../src/
 import { parsePremiereProject } from "../src/cue/premiere.js";
 import { parseId3, readMusicTags } from "../src/cue/tags.js";
 import { scanCueFolder } from "../src/cue/watch.js";
-import { callMcpTool, handleJsonRpcMessage } from "../src/mcp/server.js";
+import { callMcpTool, handleJsonRpcMessage, listToolsForProfile } from "../src/mcp/server.js";
 import { createMcpSession } from "../src/mcp/session.js";
 import { readInputFile } from "../src/safety/files.js";
 import { createTrackFilter } from "../src/safety/filter.js";
 import { runSociety } from "../src/society/command.js";
 import { folderSender } from "../src/society/send.js";
 import { parseDelimited, readTable, splitByMember } from "../src/society/split.js";
-import { cueSheetDocumentSchema } from "../src/types.js";
+import { cueSheetDocumentSchema, venueConcertsDocumentSchema } from "../src/types.js";
 import { askBarAnswers, quoteBar, readBarFlags, readNumber } from "../src/venue/bar.js";
 import { parseBoxOfficeReportCsv, parseBoxOfficeReportFile, parseTime } from "../src/venue/report.js";
 import { processVenueReportFile, startVenueFolderWatch, type WatchFileOutcome } from "../src/venue/watch.js";
@@ -858,5 +858,108 @@ describe("third-pass audit regressions", () => {
     } finally {
       vi.restoreAllMocks();
     }
+  });
+});
+
+describe("fourth-pass audit regressions", () => {
+  it("handles XMEML trailing track <enabled>FALSE</enabled>, bypassed clip <filter>, and FCPXML enabled='0'", () => {
+    const xmeml = `<xmeml version="4"><sequence><name>Ep</name><media><audio>
+      <track>
+        <name>MutedTrack</name>
+        <clipitem><name>SkipTrack.wav</name><enabled>TRUE</enabled><start>0</start><end>240</end><rate><timebase>24</timebase></rate></clipitem>
+        <enabled>FALSE</enabled>
+      </track>
+      <track>
+        <name>ActiveTrack</name>
+        <clipitem>
+          <name>KeptWithBypassedFx.wav</name>
+          <enabled>TRUE</enabled>
+          <start>0</start><end>240</end><rate><timebase>24</timebase></rate>
+          <filter><effect><name>EQ</name></effect><enabled>FALSE</enabled></filter>
+        </clipitem>
+        <clipitem>
+          <name>DisabledClip.wav</name>
+          <start>240</start><end>480</end><rate><timebase>24</timebase></rate>
+          <filter><effect><name>Levels</name></effect><enabled>TRUE</enabled></filter>
+          <enabled>FALSE</enabled>
+        </clipitem>
+        <enabled>TRUE</enabled>
+      </track>
+    </audio></media></sequence></xmeml>`;
+    const xRes = extractCueSheet(xmeml, { filename: "ep.xml" });
+    expect(xRes.document.cues.map((c) => c.cueTitle)).toEqual(["KeptWithBypassedFx"]);
+
+    const fcpxml = `<fcpxml><project name="P"><sequence><spine>
+      <asset-clip name="Muted.wav" audioRole="music" enabled="0" offset="0s" duration="240/24s"/>
+      <audio name="MutedAudio.wav" role="music" enabled="0" offset="0s" duration="240/24s"/>
+      <asset-clip name="ShortStinger.wav" audioRole="music" offset="0s" duration="0.4s"/>
+    </spine></sequence></project></fcpxml>`;
+    const fRes = extractCueSheet(fcpxml, { filename: "p.fcpxml" });
+    expect(fRes.document.cues.map((c) => [c.cueTitle, c.durationSeconds])).toEqual([["ShortStinger", 1]]);
+    expect(parseCueDurationSeconds("0.4s")).toBe(1);
+    expect(parseCueDurationSeconds("0s")).toBe(0);
+  });
+
+  it("keeps Premiere nested sequences nested even when placed on a muted track", () => {
+    const ticks = (s: number) => Math.round(s * 254_016_000_000);
+    const xml = `<?xml version="1.0"?><PremiereData Version="3">
+      <Media ObjectUID="m1"><FilePath>/x/NestedSong.wav</FilePath></Media>
+      <AudioMediaSource ObjectID="1"><MediaSource><Media ObjectURef="m1"/></MediaSource></AudioMediaSource>
+      <AudioClip ObjectID="2"><Clip><Source ObjectRef="1"/></Clip></AudioClip>
+      <SubClip ObjectID="3"><Clip ObjectRef="2"/></SubClip>
+      <AudioClipTrackItem ObjectID="4"><ClipTrackItem><TrackItem><Start>0</Start><End>${ticks(10)}</End></TrackItem><SubClip ObjectRef="3"/></ClipTrackItem></AudioClipTrackItem>
+      <AudioClipTrack ObjectID="5"><ClipTrack><Track><Index>0</Index><IsMuted>false</IsMuted></Track><TrackItem ObjectRef="4"/></ClipTrack></AudioClipTrack>
+      <AudioTrackGroup ObjectID="6"><Track ObjectURef="5"/></AudioTrackGroup>
+      <Sequence ObjectUID="seq-sub"><TrackGroup><Second ObjectRef="6"/></TrackGroup><Name>SubMusic</Name></Sequence>
+      <AudioSequenceSource ObjectID="7"><SequenceSource><Sequence ObjectURef="seq-sub"/></SequenceSource></AudioSequenceSource>
+      <AudioClip ObjectID="8"><Clip><Source ObjectRef="7"/></Clip></AudioClip>
+      <SubClip ObjectID="9"><Clip ObjectRef="8"/></SubClip>
+      <AudioClipTrackItem ObjectID="10"><ClipTrackItem><TrackItem><Start>0</Start><End>${ticks(10)}</End></TrackItem><SubClip ObjectRef="9"/></ClipTrackItem></AudioClipTrackItem>
+      <AudioClipTrack ObjectID="11"><ClipTrack><Track><Index>0</Index><IsMuted>true</IsMuted></Track><TrackItem ObjectRef="10"/></ClipTrack></AudioClipTrack>
+      <AudioTrackGroup ObjectID="12"><Track ObjectURef="11"/></AudioTrackGroup>
+      <Sequence ObjectUID="seq-main"><TrackGroup><Second ObjectRef="12"/></TrackGroup><Name>Episode01</Name></Sequence>
+    </PremiereData>`;
+    const parsed = parsePremiereProject(gzipSync(xml));
+    expect(parsed.sequence).toBe("Episode01");
+    expect(parsed.cues).toEqual([]);
+  });
+
+  it("allows nullable promoter/amount in MCP venue submit schema, batches >200 concerts, and returns JSON from cue export --json", async () => {
+    const venueSubmitTool = listToolsForProfile("venue").find((t) => t.name === "palindrom_venue_submit")!;
+    const itemProps = (venueSubmitTool.inputSchema.properties as { concerts: { items: { properties: Record<string, { type: unknown }> } } }).concerts.items.properties;
+    expect(itemProps.promoter!.type).toEqual(["string", "null"]);
+    expect(itemProps.amountBeforeTaxes!.type).toEqual(["number", "null"]);
+
+    const concerts = Array.from({ length: 205 }, (_, i) => ({
+      artist: `Artiste ${i}`,
+      performedOn: `2026-01-${String((i % 28) + 1).padStart(2, "0")}`,
+      startTime: "20:00",
+      amountBeforeTaxes: 100,
+      isFree: false,
+      promoter: null,
+    }));
+    expect(venueConcertsDocumentSchema.safeParse({ concerts }).success).toBe(true);
+
+    const batches: number[] = [];
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      const body = JSON.parse(String(init?.body)) as { concerts: unknown[] };
+      batches.push(body.concerts.length);
+      return Response.json({ ok: true, added: body.concerts.length, skippedExisting: 0, skippedUpcoming: 0 });
+    };
+    const res = await callMcpTool(
+      "venue",
+      "palindrom_venue_submit",
+      { concerts },
+      { apiKey: "palindrom_venue_test", apiUrl: "https://app.test.invalid", fetchImpl, confirm: async () => true },
+    );
+    expect(res.isError).toBeUndefined();
+    expect(batches).toEqual([200, 5]);
+    expect(res.data).toMatchObject({ added: 205 });
+
+    const sheetPath = join(root, "export-json.json");
+    writeFileSync(sheetPath, JSON.stringify({ productionTitle: "Série", cues: [{ cueTitle: "Thème", durationSeconds: 30 }] }));
+    const exported = spawnSync(process.execPath, ["--import", "tsx", "src/cli.ts", "cue", "export", sheetPath, "--json"], { encoding: "utf8" });
+    expect(exported.status).toBe(0);
+    expect(JSON.parse(exported.stdout)).toMatchObject({ ok: true, cueCount: 1, csv: expect.stringContaining("Thème") });
   });
 });

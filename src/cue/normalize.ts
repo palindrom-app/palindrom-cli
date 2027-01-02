@@ -117,7 +117,7 @@ export function parseCueDurationSeconds(value: string | null | undefined, fps = 
   if (plainSec) {
     const num = Number(plainSec[1]!.replace(",", "."));
     if (!Number.isFinite(num) || num < 0 || num > 86_400) return null;
-    return Math.round(num);
+    return num > 0 ? Math.max(1, Math.round(num)) : 0;
   }
 
   return null;

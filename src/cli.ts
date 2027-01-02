@@ -10,6 +10,7 @@ import {
   submitVenueConcerts,
   writeLocalConfig,
 } from "./client.js";
+import { buildAvrCueSheet } from "./cue/avr.js";
 import { formatCueDuration, parseIsoDate } from "./cue/normalize.js";
 import { extractCueFile, type ExtractFileOptions, type ExtractFileResult } from "./cue/file.js";
 import { SUPPORTED_CUE_FORMATS, type SupportedCueFormat } from "./cue/parsers.js";
@@ -22,6 +23,7 @@ import { readSecret } from "./safety/prompt.js";
 import { assertSecureUrl } from "./safety/request.js";
 import { localIsoDate, printable } from "./safety/text.js";
 import {
+  type CueSheetDocument,
   cueSheetDocumentSchema,
   PALINDROM_PROFILES,
   type PalindromProfile,
@@ -190,6 +192,11 @@ Usage:
                                (prepares a cue sheet for each new or changed .prproj, .ptx, .edl, .fcpxml or Pro Tools .txt)
   palindrom cue validate <file.json> [--json]
   palindrom cue export <file.json> [--lang fr|en] [--out <file.csv>]
+  palindrom cue export <file.json> --format avr --category <code> --duration HH:MM:SS --country <CA,FR>
+                               (--year <YYYY> | --first-release YYYY-MM-DD) --role <code> --provider <name>
+                               --email <address> --prepared-by <name> --reference <your number>
+                               [--season <str>] [--classification O|R|D] [--date YYYY-MM-DD] [--out <file.json>] [--json]
+                               (CISAC's AVR+ 1.0: says what is missing, never guesses it)
   palindrom cue submit <file.json> [--api-url <url>] [--json]
 
   palindrom venue parse <report.csv|xlsx> [--taxes-included] [--association-member] [--today YYYY-MM-DD]
@@ -236,6 +243,62 @@ function fail(message: string, asJson: boolean, code = 1): never {
 /** Societies have no MCP profile: an assistant never gets to read a whole distribution. */
 function keyOwner(apiKey: string | null): PalindromProfile | "society" | null {
   return apiKey?.startsWith(SOCIETY_KEY_PREFIX) ? "society" : detectProfileFromApiKey(apiKey);
+}
+
+const AVR_FLAGS = [
+  "category", "duration", "year", "first-release", "country", "season",
+  "role", "provider", "email", "prepared-by", "reference", "classification", "date",
+] as const;
+
+/** Where the mistake is: "cues.3.avr.work.parties.0.society: unknown code". */
+function issueText(error: { issues: ReadonlyArray<{ path: readonly PropertyKey[]; message: string }> }): string {
+  const issue = error.issues[0];
+  return issue ? [issue.path.join("."), issue.message].filter(Boolean).join(": ") : "schema error";
+}
+
+function exportAvr(sheet: CueSheetDocument, flags: Record<string, string | boolean>, asJson: boolean): void {
+  const given = (flag: (typeof AVR_FLAGS)[number]) => requireStrFlag(flags, flag, asJson);
+  const result = buildAvrCueSheet(
+    sheet,
+    {
+      category: given("category"),
+      duration: given("duration"),
+      year: given("year"),
+      firstRelease: given("first-release"),
+      countries: given("country"),
+      season: given("season"),
+      role: given("role"),
+      provider: given("provider"),
+      email: given("email"),
+      preparedBy: given("prepared-by"),
+      reference: given("reference"),
+      classification: given("classification"),
+      date: given("date"),
+    },
+    localIsoDate(),
+  );
+  if (!result.ok) {
+    if (asJson) {
+      printJson({ ok: false, error: "AVR+ needs more facts", problems: result.problems });
+    } else {
+      process.stderr.write(`AVR+ needs more facts. Nothing was written.\n${result.problems.map((text) => `  - ${printable(text)}\n`).join("")}`);
+    }
+    process.exit(2);
+  }
+  const { avr, worksLeftOut } = result;
+  const outPath = requireStrFlag(flags, "out", asJson);
+  if (outPath) writeOutFile(outPath, `${JSON.stringify(avr, null, 2)}\n`, asJson);
+  if (asJson) {
+    printJson({ ok: true, ...(outPath ? { writtenTo: outPath } : { avr }), cueCount: sheet.cues.length, worksLeftOut });
+    return;
+  }
+  if (outPath) process.stdout.write(`Exported AVR+ 1.0 (${sheet.cues.length} cues) -> ${outPath}\n`);
+  else printJson(avr);
+  if (worksLeftOut.length > 0) {
+    process.stderr.write(
+      `Note: composer, publisher and ISWC are not in the file for cue ${worksLeftOut.join(", ")}. AVR+ only takes them with each party's share and society: add a "work" in the cue's "avr" block (see the README).\n`,
+    );
+  }
 }
 
 export async function runCli(argv: readonly string[]): Promise<void> {
@@ -466,14 +529,20 @@ export async function runCli(argv: readonly string[]): Promise<void> {
     }
 
     if (action === "export") {
-      rejectUnknownFlags(flags, ["lang", "out", "json"], asJson);
+      const format = requireStrFlag(flags, "format", asJson) ?? "csv";
+      if (format !== "csv" && format !== "avr") fail(`Invalid --format "${format}". Expected: csv, avr.`, asJson);
+      rejectUnknownFlags(flags, ["format", "out", "json", ...(format === "avr" ? AVR_FLAGS : ["lang"])], asJson);
       if (!target) fail("Missing cue sheet JSON file path.", asJson);
       const raw = readJsonFile(target, asJson);
       const parsed = cueSheetDocumentSchema.safeParse(raw);
-      if (!parsed.success) fail(`Invalid cue sheet JSON: ${parsed.error.issues[0]?.message ?? "schema error"}`, asJson, 2);
+      if (!parsed.success) fail(`Invalid cue sheet JSON: ${issueText(parsed.error)}`, asJson, 2);
       const validation = validateCueSheet(parsed.data);
       if (!validation.valid) {
         fail(`Cannot export invalid cue sheet: ${validation.errors.map((e) => e.code).join(", ")}`, asJson, 2);
+      }
+      if (format === "avr") {
+        exportAvr(parsed.data, flags, asJson);
+        return;
       }
       const lang = validLangFlag(flags, "fr", asJson);
       const csv = buildSocanCueSheetCsv(parsed.data, lang);
@@ -485,6 +554,8 @@ export async function runCli(argv: readonly string[]): Promise<void> {
         } else {
           process.stdout.write(`Exported SOCAN CSV (${validation.cueCount} cues) -> ${outPath}\n`);
         }
+      } else if (asJson) {
+        printJson({ ok: true, csv, cueCount: validation.cueCount, warnings: validation.warnings });
       } else {
         process.stdout.write(`${csv}\n`);
       }

@@ -11,11 +11,11 @@ Local-first CLI & role-scoped MCP server for **Palindrom** (*La musique jouée, 
 Requires Node 22+.
 
 ```bash
-npm install -g @palindrom-app/cli@0.3.2
+npm install -g @palindrom-app/cli@0.4.0
 palindrom --help
 ```
 
-To try it without installing, replace `palindrom` with `npx @palindrom-app/cli@0.3.2` in any command below.
+To try it without installing, replace `palindrom` with `npx @palindrom-app/cli@0.4.0` in any command below.
 
 To build it from this repository: `pnpm install && pnpm run build`, then `node dist/cli.js --help`.
 
@@ -65,6 +65,52 @@ palindrom cue export cue-sheet.json --lang fr --out cue-sheet-socan.csv
 # 4. Optional: submit & seal on Palindrom (requires palindrom_producer_... key)
 palindrom cue submit cue-sheet.json
 ```
+
+### Export to AVR+ (CISAC's JSON format)
+
+[AVR+ 1.0](https://formats.cisac.org/avr/) is the cue sheet format that CISAC launched in June 2026. Ask the society that receives the cue sheet if it accepts AVR+ already; the CSV above stays the default.
+
+```bash
+palindrom cue export cue-sheet.json --format avr \
+  --category SER --duration 00:42:00 --year 2026 --country CA \
+  --role PR --provider "Productions du Fleuve" --email musique@example.com \
+  --prepared-by "Camille Roy" --reference PF-103 --out cue-sheet-avr.json
+```
+
+AVR+ needs facts that an edit does not hold. The tool lists all the missing ones and writes nothing until they are there. It never guesses them.
+
+- `--category`: `SER` series, `MIN` mini-series, `FIL` film, `DOC` documentary, `REA` reality, `SHW` show, `COM` commercial… The error message lists all the codes.
+- `--role`: who provides the cue sheet, such as `PR` (production company) or `BR` (broadcaster).
+- `--year` of production, or `--first-release`. The air date is not used: it can be a rerun.
+- `--classification`: `O` original (default), `R` revision or `D` draft.
+
+Some facts belong to a cue. Write them in its `avr` block in `cue-sheet.json`. They stay on this computer: `cue submit` does not send them.
+
+```json
+{
+  "cueTitle": "Ouverture",
+  "usageType": "main_title",
+  "durationSeconds": 45,
+  "iswc": "T-123.456.789-0",
+  "avr": {
+    "type": "V",
+    "work": {
+      "source": "C",
+      "territory": "+2136",
+      "parties": [
+        { "lastName": "Roy", "firstName": "Camille", "role": "CA", "society": "101", "performing": 50, "mechanical": 50 },
+        { "lastName": "Éditions du Quai", "role": "E", "society": "101", "performing": 50, "mechanical": 50 }
+      ]
+    }
+  }
+}
+```
+
+- `type`: `I` instrumental or `V` vocal. Needed for opening and closing themes, logos, bumpers and "other".
+- `usage`: needed for a logo (`L`) or a bumper (`U`), and for "other".
+- `work`: **without it, the composer, the publisher and the ISWC are not in the AVR+ file**, because AVR+ only takes them with each party's share and society. The tool says which cues are concerned. `101` is SOCAN, `099` is "no society", `+2136` is the world.
+
+A valid file is well written, not necessarily right: check it, and try it in the validator of [CISAC's portal](https://formats.cisac.org/avr/).
 
 ### Let a folder do it
 
@@ -233,7 +279,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-cue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli@0.3.2", "mcp", "--profile", "producer"],
+      "args": ["-y", "@palindrom-app/cli@0.4.0", "mcp", "--profile", "producer"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_producer_..."
       }
@@ -248,7 +294,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-venue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli@0.3.2", "mcp", "--profile", "venue"],
+      "args": ["-y", "@palindrom-app/cli@0.4.0", "mcp", "--profile", "venue"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_venue_..."
       }
@@ -259,7 +305,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
 
 The key in `env` is readable in that file. To avoid it, run `palindrom auth login` and remove the whole `env` block; keep `env` if this computer uses both a producer and a venue key.
 
-The version is written on purpose (`@0.3.2`): your key is never given to a release you did not choose. Change it to update.
+The version is written on purpose (`@0.4.0`): your key is never given to a release you did not choose. Change it to update.
 
 The assistant cannot submit on its own: your client shows you what would be sent, and you approve. If your client cannot ask, nothing is sent and you run `palindrom cue submit` or `palindrom venue submit` yourself. To skip the question, set `PALINDROM_MCP_SUBMIT` to `allow` in `env`.
 

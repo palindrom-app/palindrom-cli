@@ -98,12 +98,23 @@ export function parsePremiereProject(
   const object = indexObjects(xml);
   let clips = 0;
 
+  const nestedIn = (item: string): string | undefined => {
+    const subClip = object(refs(item, "SubClip")[0], "SubClip");
+    const clip = object(refs(subClip, "Clip")[0], "AudioClip");
+    return refs(object(refs(clip, "Source")[0], "AudioSequenceSource"), "Sequence")[0];
+  };
+
   const collect = (sequenceId: string, into: Collected, window: { from: number; to: number; toRoot: (t: number) => number }, depth: number, outerTrack: string | null) => {
     const group = refs(object(sequenceId, "Sequence"), "Second").map((id) => object(id, "AudioTrackGroup")).find(Boolean) ?? "";
     for (const trackXml of refs(group, "Track").map((id) => object(id, "AudioClipTrack"))) {
       const head = trackXml.slice(0, Math.max(0, trackXml.indexOf("</Track>")));
       const items = refs(trackXml, "TrackItem");
       if (text(head, "IsMuted") === "true") {
+        // Still record nested sequences on muted tracks so they are not mistaken for top-level episodes.
+        for (const item of items.map((id) => object(id, "AudioClipTrackItem")).filter(Boolean)) {
+          const nestedId = nestedIn(item);
+          if (nestedId) into.nested.add(nestedId);
+        }
         into.skipped += items.length;
         continue;
       }
@@ -113,6 +124,12 @@ export function parsePremiereProject(
       for (const item of items.map((id) => object(id, "AudioClipTrackItem")).filter(Boolean)) {
         clips += 1;
         if (clips > MAX_CLIPS) throw new Error("This project is too large to read.");
+        const subClip = object(refs(item, "SubClip")[0], "SubClip");
+        const clip = object(refs(subClip, "Clip")[0], "AudioClip");
+        const sourceId = refs(clip, "Source")[0];
+        const nestedId = refs(object(sourceId, "AudioSequenceSource"), "Sequence")[0];
+        if (nestedId) into.nested.add(nestedId);
+
         const start = time(item, "Start");
         const from = Math.max(start, window.from);
         const to = Math.min(time(item, "End"), window.to);
@@ -122,13 +139,7 @@ export function parsePremiereProject(
           into.skipped += 1;
           continue;
         }
-        const subClip = object(refs(item, "SubClip")[0], "SubClip");
-        const clip = object(refs(subClip, "Clip")[0], "AudioClip");
-        const sourceId = refs(clip, "Source")[0];
-
-        const nestedId = refs(object(sourceId, "AudioSequenceSource"), "Sequence")[0];
         if (nestedId) {
-          into.nested.add(nestedId);
           if (depth >= MAX_NESTING) continue;
           const inPoint = time(clip, "InPoint");
           const rawSpeed = Number(text(clip, "PlaybackSpeed") ?? 1);
