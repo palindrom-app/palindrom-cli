@@ -66,6 +66,52 @@ palindrom cue export cue-sheet.json --lang fr --out cue-sheet-socan.csv
 palindrom cue submit cue-sheet.json
 ```
 
+### Export to AVR+ (CISAC's JSON format)
+
+[AVR+ 1.0](https://formats.cisac.org/avr/) is the cue sheet format that CISAC launched in June 2026. Ask the society that receives the cue sheet if it accepts AVR+ already; the CSV above stays the default.
+
+```bash
+palindrom cue export cue-sheet.json --format avr \
+  --category SER --duration 00:42:00 --year 2026 --country CA \
+  --role PR --provider "Productions du Fleuve" --email musique@example.com \
+  --prepared-by "Camille Roy" --reference PF-103 --out cue-sheet-avr.json
+```
+
+AVR+ needs facts that an edit does not hold. The tool lists all the missing ones and writes nothing until they are there. It never guesses them.
+
+- `--category`: `SER` series, `MIN` mini-series, `FIL` film, `DOC` documentary, `REA` reality, `SHW` show, `COM` commercial… The error message lists all the codes.
+- `--role`: who provides the cue sheet, such as `PR` (production company) or `BR` (broadcaster).
+- `--year` of production, or `--first-release`. The air date is not used: it can be a rerun.
+- `--classification`: `O` original (default), `R` revision or `D` draft.
+
+Some facts belong to a cue. Write them in its `avr` block in `cue-sheet.json`. They stay on this computer: `cue submit` does not send them.
+
+```json
+{
+  "cueTitle": "Ouverture",
+  "usageType": "main_title",
+  "durationSeconds": 45,
+  "iswc": "T-123.456.789-0",
+  "avr": {
+    "type": "V",
+    "work": {
+      "source": "C",
+      "territory": "+2136",
+      "parties": [
+        { "lastName": "Roy", "firstName": "Camille", "role": "CA", "society": "101", "performing": 50, "mechanical": 50 },
+        { "lastName": "Éditions du Quai", "role": "E", "society": "101", "performing": 50, "mechanical": 50 }
+      ]
+    }
+  }
+}
+```
+
+- `type`: `I` instrumental or `V` vocal. Needed for opening and closing themes, logos, bumpers and "other".
+- `usage`: needed for a logo (`L`) or a bumper (`U`), and for "other".
+- `work`: **without it, the composer, the publisher and the ISWC are not in the AVR+ file**, because AVR+ only takes them with each party's share and society. The tool says which cues are concerned. `101` is SOCAN, `099` is "no society", `+2136` is the world.
+
+A valid file is well written, not necessarily right: check it, and try it in the validator of [CISAC's portal](https://formats.cisac.org/avr/).
+
 ### Let a folder do it
 
 ```bash

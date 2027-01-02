@@ -33,6 +33,7 @@ description: Prepare, validate, export, and seal SOCAN/CISAC audiovisual cue she
    ```bash
    palindrom cue export cue-sheet.json --lang fr --out cue-sheet-socan.csv
    ```
+   For CISAC's AVR+ JSON, add `--format avr`. It lists the facts it needs: ask the user for each one, and never fill in a category, a share, a society or a territory yourself.
 5. **Submit & seal on Palindrom** (only if user confirms and has a `palindrom_producer_...` key):
    ```bash
    palindrom cue submit cue-sheet.json --json

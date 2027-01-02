@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { avrCueSchema } from "./cue/avr.js";
 
 export const PALINDROM_PROFILES = ["producer", "venue"] as const;
 export type PalindromProfile = (typeof PALINDROM_PROFILES)[number];
@@ -46,6 +47,8 @@ export const cueItemSchema = z.object({
   artist: z.string().trim().max(200).nullable().optional(),
   isrc: z.string().trim().max(12).nullable().optional(),
   publisherOrLabel: z.string().trim().max(200).nullable().optional(),
+  /** Written by a person, only for the AVR+ export. Kept locally too. */
+  avr: avrCueSchema.optional(),
 });
 
 export type CueItem = z.infer<typeof cueItemSchema>;
