@@ -11,11 +11,11 @@ Local-first CLI & role-scoped MCP server for **Palindrom** (*La musique jouée, 
 Requires Node 22+.
 
 ```bash
-npm install -g @palindrom-app/cli@0.3.2
+npm install -g @palindrom-app/cli@0.4.0
 palindrom --help
 ```
 
-To try it without installing, replace `palindrom` with `npx @palindrom-app/cli@0.3.2` in any command below.
+To try it without installing, replace `palindrom` with `npx @palindrom-app/cli@0.4.0` in any command below.
 
 To build it from this repository: `pnpm install && pnpm run build`, then `node dist/cli.js --help`.
 
@@ -279,7 +279,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-cue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli@0.3.2", "mcp", "--profile", "producer"],
+      "args": ["-y", "@palindrom-app/cli@0.4.0", "mcp", "--profile", "producer"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_producer_..."
       }
@@ -294,7 +294,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
   "mcpServers": {
     "palindrom-venue": {
       "command": "npx",
-      "args": ["-y", "@palindrom-app/cli@0.3.2", "mcp", "--profile", "venue"],
+      "args": ["-y", "@palindrom-app/cli@0.4.0", "mcp", "--profile", "venue"],
       "env": {
         "PALINDROM_API_KEY": "palindrom_venue_..."
       }
@@ -305,7 +305,7 @@ Tools are strictly isolated by profile — a venue assistant never sees AV editi
 
 The key in `env` is readable in that file. To avoid it, run `palindrom auth login` and remove the whole `env` block; keep `env` if this computer uses both a producer and a venue key.
 
-The version is written on purpose (`@0.3.2`): your key is never given to a release you did not choose. Change it to update.
+The version is written on purpose (`@0.4.0`): your key is never given to a release you did not choose. Change it to update.
 
 The assistant cannot submit on its own: your client shows you what would be sent, and you approve. If your client cannot ask, nothing is sent and you run `palindrom cue submit` or `palindrom venue submit` yourself. To skip the question, set `PALINDROM_MCP_SUBMIT` to `allow` in `env`.
 
